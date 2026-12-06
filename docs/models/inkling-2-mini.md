@@ -121,3 +121,56 @@ For A/B tests and bug reports only. Each one disables a speed-up, and none of th
 
 The drafter switches change only which tokens are proposed, never what the model accepts. Output distributions
 stay the same; only speed changes.
+
+## Driving it from llama-swap
+
+For [llama-swap](https://github.com/githubnext/llama-swap) setups on an R9700, this model entry (contributed by
+@mostlygeek in #1, shared from their gist for R9700 users) runs the same image with 196K context, 2 slots and DSpark
+speculative decoding, and strips the sampler params the engine re-maps itself:
+
+```yaml
+macros:
+  MPATH: /path/to/models
+  default_strip_params: temperature, min_p, top_k, top_p
+models:
+  # vllm-redshift: Inkling-2-Mini on the R9700 (196K ctx, 2 slots, DSpark)
+  # weights: hf download thinkingmachines/Inkling-2-Mini --local-dir ${MPATH}/redshift/Inkling-2-Mini
+  # server: https://github.com/abhinand5/vllm-redshift
+  inkling-2-mini:
+    capacities:
+      r9700: 31
+    ttl: 7200
+    filters:
+      stripParams: ${default_strip_params} max_completion_tokens max_tokens
+      setParams:
+        max_completion_tokens: 65536
+        max_tokens: 65536
+    cmd: |
+      docker run
+        --rm --name inkling2-redshift
+        --device /dev/kfd --device /dev/dri --ipc host
+        -p 127.0.0.1:${PORT}:8000
+        -e ROCR_VISIBLE_DEVICES=1
+        -v ${MPATH}/redshift/Inkling-2-Mini:/model:ro
+        -v redshift-cache:/root/.cache
+        ghcr.io/abhinand5/vllm-redshift:inkling2-mini
+        vllm serve /model
+        --served-model-name inkling-2-mini
+        --max-model-len 196608
+        --max-num-seqs 2
+        --kv-cache-dtype fp8 --kv-cache-memory-bytes 9126805504
+        --reasoning-parser inkling
+        --tool-call-parser inkling --enable-auto-tool-choice
+        --limit-mm-per-prompt '{"image":64}'
+        --enable-prompt-tokens-details --enable-force-include-usage
+        --enable-per-request-metrics --per-request-spec-decode-metrics summary
+        --speculative-config '{"method":"dspark","num_speculative_tokens":7,"kv_cache_dtype":"fp8","enable_adaptive_verification":true,"draft_sample_method":"probabilistic"}'
+    cmdStop: docker stop -t 15 inkling2-redshift
+    capabilities:
+      in: [text, image]
+      out: [text]
+      tools: true
+```
+
+It reuses the `redshift-cache` volume described under "Running it", so the first llama-swap start pays the same
+graph-capture cost and every later start is warm.
