@@ -15,33 +15,43 @@
 
 Upstream vLLM routinely launches new architectures only for NVIDIA Hopper/Blackwell or AMD MI355X datacenter GPUs, leaving consumer RDNA4 cards (`gfx1201`, 32 GB) either unsupported or stuck on slow, heavily compressed fallbacks. **vllm-redshift** bridges that gap one model at a time: native RDNA4 HIP & Triton kernels, lossless speculative decoding, and VRAM-engineered KV/offload paths — maintained as clean, byte-exact patch series on top of pinned upstream vLLM and shipped as turnkey OpenAI-compatible Docker images.
 
-## Supported models at a glance (1× Radeon AI PRO R9700, 32 GB)
+## Supported models
 
-| Model | Weights & Fidelity | Context & Modes | Decode Speed (Spec Decode) | Prefill Speed | Full Guide |
-|---|---|---|---|---|---|
-| **[Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md)** (`v0.3.0`)<br>35B / 3B active hybrid GDN+QSA MoE + Vision + PLE | [`RedShift-6bpw`](https://huggingface.co/Abhinand/Qwen4-35B-A3B-RedShift-6bpw): untouched BF16 dense/attn/shared/`lm_head`/vision + EXL3 `K=5,6` routed experts (`5.09 bpw` routed / `6.15 bpw` all GPU weights, `26.03 GiB`) + NVMe-offloaded FP8 PLE (`19.07 GiB`, `0` VRAM). **KLD `0.0201` vs BF16** (25% lower than 37 GB Official FP8) | **`default`:** `262K` ctx + Vision + DFlash2 (FP8 KV)<br>**`long_ctx`:** **`512K`** (`524,288`) text + DFlash2 (NVFP4 KV, `538K` pool)<br>**`concurrent`:** `192K` × **4 streams** + DFlash2 (NVFP4 KV, `431K` pool) | **DFlash2 `k=7`** (`AL = 3.25`):<br>• Non-thinking (`T=0.7`): **`158.7` mean / `202.4` peak tok/s**<br>• Thinking (`T=1.0`): **`122.9–132.6` mean / `214.6` peak tok/s**<br>• Greedy (`T=0.0`): **`142.8` mean / `244.0` peak tok/s** (`175.4` code)<br>• 4× concurrent: **`244.6 tok/s` aggregate** (`61–89`/stream)<br>• Long ctx: **`158.5 tok/s` at 209K** | **`1,400–1,850` tok/s** (`4K–64K`), **`1,359` tok/s** at `437K` NIAH | [`docs/models/qwen4-35b-a3b.md`](docs/models/qwen4-35b-a3b.md)<br>[`CHANGELOG.md`](models/qwen4-35b-a3b/CHANGELOG.md) |
-| **[Inkling-2-Mini](docs/models/inkling-2-mini.md)** (`v0.5.1`)<br>26B / 3.5B active MoE + Vision | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini): **as shipped** (NVFP4 + MXFP8 experts, BF16 dense/attn/`lm_head`/vision, `20 GiB`, zero requantization) | **`196,608` (`192K`)** × **2 concurrent** requests (`416,701`-tok FP8 KV pool) + up to 64 images/prompt | **DSpark `k=7`** (adaptive verify):<br>• `T=1.0`: **`92–116` tok/s** short, **`~137` tok/s** at 41K, **`118–136` tok/s** at 159K<br>• `T=0.0`: **`90–134` tok/s** (`2.9–4.3×` llama.cpp Q8) | **`4,582` tok/s** @ 4K<br>**`4,495` tok/s** @ 16K<br>**`3,741` tok/s** @ 64K | [`docs/models/inkling-2-mini.md`](docs/models/inkling-2-mini.md)<br>[`CHANGELOG.md`](models/inkling2-mini/CHANGELOG.md) |
+All numbers on 1× Radeon AI PRO R9700 (32 GB).
 
-Both models include native reasoning parsers, OpenAI tool calling, multimodal vision support, and `ROCPROFILER_REGISTER_ENABLED=0` for ~0% idle CPU usage.
+| | **[Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md)** · `v0.3.0` | **[Inkling-2-Mini](docs/models/inkling-2-mini.md)** · `v0.5.1` |
+|---|---|---|
+| **Model** | 35B MoE, 3B active · vision | 26B MoE, 3.5B active · vision |
+| **Weights** | [`RedShift-6bpw`](https://huggingface.co/abhinand/Qwen4-35B-A3B-RedShift-6bpw), 26.0 GiB on GPU | [Official checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini) as shipped, 20 GiB |
+| **Quality** | KLD 0.0198 vs BF16, 25% below Official FP8 | Unchanged (no requantization) |
+| **Context** | 262K + vision · 512K text · 4 × 192K | 192K × 2 requests |
+| **Decode** | 159 tok/s mean, 244 peak · 245 total over 4 streams | 92–137 tok/s at `T=1.0` |
+| **Prefill** | 1,400–1,850 tok/s (4K–64K) | 3,700–4,600 tok/s (4K–64K) |
+| **Spec decode** | DFlash2 `k=7`, lossless (MTP-3 fallback) | DSpark `k=7`, output-exact |
+| **More** | [Guide](docs/models/qwen4-35b-a3b.md) · [Changelog](models/qwen4-35b-a3b/CHANGELOG.md) | [Guide](docs/models/inkling-2-mini.md) · [Changelog](models/inkling2-mini/CHANGELOG.md) |
+
+Both models ship native reasoning parsers, OpenAI tool calling and vision, and idle at ~0% CPU (`ROCPROFILER_REGISTER_ENABLED=0`).
 
 ## Why vllm-redshift?
 
-### Qwen4-35B-A3B (`models/qwen4-35b-a3b`)
-Running Qwen4-35B-A3B on a 32 GB card normally forces a painful trade-off: either crush the whole model down to 3–4 bit GGUFs (losing tool-calling accuracy and dropping vision) or give up on long context. `vllm-redshift` delivers **BF16-grade quality + `262K–512K` context + `159–245 tok/s`** natively inside vLLM:
+### Qwen4-35B-A3B
 
-- **Zero `exllamav3` runtime dependency — pure RDNA4 HIP:** Custom AOT-compiled wave32 HIP kernels (`csrc/qwen4_exp/exl3_moe_rdna4.cu`) run EXL3 `mul1` (`K ∈ {5, 6}`) routed experts with 16 KB LDS grouped-expert verify (`M = 3..32`), plus fused `gfx1201` `v_dot2_f32_bf16` router+softmax+top-K and shared-expert+residual-add inside a single `torch.compile`-opaque MoE block op (`-21%` step latency in `v0.3.0`).
-- **Near-BF16 fidelity on 32 GB:** Dense text, GDN, QSA, shared experts, `lm_head`, HyperConnections, and the vision tower stay untouched BF16 — hitting **`0.02014` exact KLD** vs full BF16 across 16,378 tokens (**25% closer to BF16 than 37 GB Official FP8**).
-- **Zero-VRAM NVMe PLE streaming:** The 19.1 GiB FP8 Per-Layer n-gram Embedding table streams directly from NVMe via parallel `posix_fadvise` + zero-syscall C++ `mmap` gather (`0 GiB` VRAM, `0 GiB` pinned RAM).
-- **Native RDNA4 QAT NVFP4 KV cache (`--kv-cache-dtype nvfp4`):** Custom RDNA4 Triton kernels unlock Qwen4's quantization-aware NVFP4 KV format directly on `gfx1201`, scaling a single 32 GB card to **`524,288` (`512K`) context** (`437K` NIAH verified at `1,359 tok/s`) or **`4` concurrent streams at `196K`** (`244.6 tok/s` aggregate) with DFlash2 still enabled.
-- **Mathematically lossless DFlash2 (`k=7`) + built-in MTP-3 fallback:** Uses `block` verification + `probabilistic` drafting with a `577 GB/s` RDNA4 `fp8_per_tensor` draft `lm_head` (`ROCmFP8ScaledMMLinearKernel`) while target verification stays 100% BF16.
+On a 32 GB card you normally choose between a 3–4 bit GGUF (worse tool calling, no vision) and short context. Here you get near-BF16 quality, 262K–512K context and 159–245 tok/s inside vLLM:
 
-### Inkling-2-Mini (`models/inkling2-mini`)
-Upstream vLLM targets CUDA Hopper/Blackwell and AMD MI355X (`gfx950`) block-scaled matrix instructions that RDNA4 doesn't have. `vllm-redshift` keeps the **exact official weights as shipped** (zero requantization) and replaces the math underneath:
+- **Near-BF16 quality in 26 GiB.** Only the routed experts are quantized (EXL3, 5–6 bit). Dense layers, attention, shared experts, `lm_head` and vision stay BF16: KLD `0.0198` vs BF16 over 16,378 tokens (`0.0201` with the default FP8 KV cache).
+- **Pure RDNA4 HIP kernels, no `exllamav3` at runtime.** AOT wave32 kernels for the EXL3 experts, plus a fused router + shared-expert MoE block (`-21%` step latency in `v0.3.0`). Source: `csrc/qwen4_exp/exl3_moe_rdna4.cu` in the [model patch](models/qwen4-35b-a3b/patches/model/0201-qwen4-amd-gfx1201-exl3-ple-mtp-dflash2.patch).
+- **The 19.1 GiB PLE table never touches VRAM.** It is streamed from NVMe with `mmap` and `posix_fadvise` (0 GiB VRAM, 0 GiB pinned RAM).
+- **NVFP4 KV cache on RDNA4.** Custom Triton kernels for Qwen4's QAT NVFP4 KV format reach 512K context (needle found at 437K) or 4 streams at 192K, with DFlash2 still on.
+- **Lossless speculative decoding.** DFlash2 `k=7` drafts with an FP8 `lm_head` while verification stays BF16, so output matches the target model. Falls back to the built-in MTP-3 head.
 
-- **Exact NVFP4 + MXFP8 experts on RDNA4:** Custom Triton kernels decode weights to fp16 in registers and run on RDNA4 matrix cores, with a fused SwiGLU multi-row GEMV for 1–6 token verify.
-- **Custom Triton attention + FP8 KV:** Implements Inkling's relative-position bias, attention sinks, and L2 clipping natively on ROCm (`~4,600 tok/s` prefill — `5.5×` Strata, `8.9–24×` llama.cpp).
-- **2× `196K` concurrent context in 32 GB:** Tail-only sliding-window conv-state tracking cuts per-request 196K state from `7.2 -> 3.9 GiB`, fitting two full `196K` sessions simultaneously (`416K` KV pool).
-- **DSpark speculative decoding with online adaptive verification:** Output-exact FP8 drafter, single-launch Markov recurrence, sampled drafts for `T=1.0`, and online context-aware verify-width tuning (`118–137 tok/s` at 41K–159K context).
+### Inkling-2-Mini
+
+Upstream vLLM relies on block-scaled matrix instructions that only Hopper, Blackwell and MI355X have. vllm-redshift keeps the official weights untouched and replaces the kernels:
+
+- **Exact NVFP4 + MXFP8 experts on RDNA4.** Triton kernels decode weights to fp16 in registers and use RDNA4 matrix cores, with a fused SwiGLU GEMV for 1–6 token verify.
+- **Native attention with FP8 KV.** Relative-position bias, attention sinks and L2 clipping run natively on ROCm: ~4,600 tok/s prefill, 5.5× Strata and 8.9–24× llama.cpp.
+- **Two 192K sessions in 32 GB.** Tail-only sliding-window conv-state tracking cuts per-request state from 7.2 to 3.9 GiB (416K-token KV pool).
+- **DSpark speculative decoding with adaptive verify.** Output-exact FP8 drafter that tunes verify width to the context online: 118–137 tok/s at 41K–159K.
 
 <details>
 <summary>Inkling-2-Mini head-to-head chart vs Strata &amp; llama.cpp (full details in docs/models/inkling-2-mini.md)</summary>
@@ -66,17 +76,17 @@ git clone --recursive https://github.com/abhinand5/vllm-redshift && cd vllm-reds
 ```bash
 scripts/build-image.sh qwen4-35b-a3b   # or IMAGE=ghcr.io/abhinand5/vllm-redshift:qwen4-35b-a3b
 
-# 1. Default: 262K context, Vision + DFlash2, FP8 KV (0.0201 exact KLD)
+# default: 262K context + vision, FP8 KV
 MODEL_DIR=~/models/Qwen4-35B-A3B-RedShift-6bpw scripts/serve.sh qwen4-35b-a3b
 
-# 2. Long context: 512K (524,288) context, text-only + DFlash2, native QAT NVFP4 KV (538K pool)
+# long_ctx: 512K context, text only, NVFP4 KV
 MODE=long_ctx MODEL_DIR=~/models/Qwen4-35B-A3B-RedShift-6bpw scripts/serve.sh qwen4-35b-a3b
 
-# 3. Concurrent: 192K (196,608) context, up to 4 concurrent streams + DFlash2, NVFP4 KV (431K pool, 245 tok/s agg)
+# concurrent: 4 streams × 192K, text only, NVFP4 KV
 MODE=concurrent MODEL_DIR=~/models/Qwen4-35B-A3B-RedShift-6bpw scripts/serve.sh qwen4-35b-a3b
 ```
 
-*(If [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) is at `~/models/Qwen4-35B-A3B-Dflash2` or `DRAFT_DIR=...`, DFlash2 `k=7` activates automatically; otherwise it falls back seamlessly to the checkpoint's built-in MTP-3.)*
+DFlash2 turns on when [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) is at `~/models/Qwen4-35B-A3B-Dflash2` (or `DRAFT_DIR=...`); otherwise the built-in MTP-3 head is used.
 
 ### Run Inkling-2-Mini
 
@@ -104,16 +114,16 @@ Upstream vLLM is a pinned git submodule (`vllm/`, never edited). Each model dire
 targets and a patch series on top, so models can sit on different vLLM versions and a rebase is "bump the commit,
 refresh the patches".
 
-```
-models/<model>/model.env       VERSION, VLLM_COMMIT, PATCHES, modes, image tag, serve flags
-models/<model>/patches/        upstream/ open upstream PRs the model needs (dropped as they merge)
-                               core/     small generic vLLM fixes, one per patch
-                               model/    the model's AMD backend + its tests
-models/<model>/CHANGELOG.md    what changed per version, with numbers
-docs/models/<model>.md         complete user guide, modes, benchmarks, and tuning
-docker/Dockerfile.rocm-gfx1201 pip ROCm 10.0 (TheRock) + torch 2.13 + Triton 3.8, no system ROCm needed
-results/<model>/*.json         verified benchmark runs from each release
-```
+| Path | Contents |
+|---|---|
+| `models/<model>/model.env` | `VERSION`, `VLLM_COMMIT`, `PATCHES`, modes, image tag, serve flags |
+| `models/<model>/patches/upstream/` | open upstream PRs the model needs (dropped as they merge) |
+| `models/<model>/patches/core/` | small generic vLLM fixes, one per patch |
+| `models/<model>/patches/model/` | the model's AMD backend and its tests |
+| `models/<model>/CHANGELOG.md` | what changed per version, with numbers |
+| `docs/models/<model>.md` | user guide: modes, benchmarks, tuning |
+| `docker/Dockerfile.rocm-gfx1201` | pip ROCm 10.0 (TheRock) + torch 2.13 + Triton 3.8; no system ROCm needed |
+| `results/<model>/*.json` | verified benchmark runs from each release |
 
 <details>
 <summary><b>Scripts</b></summary>
