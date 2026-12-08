@@ -1,0 +1,208 @@
+redshift patch: core/0103-spec-decode-dflash-and-eagle-vram-sharing.patch
+cut from: ad1d7b4053..c2e73ba33c -- vllm/config/speculative.py vllm/model_executor/layers/quantization/online/lm_head.py vllm/model_executor/models/qwen3_dflash.py vllm/v1/worker/gpu/spec_decode/dflash/config.py vllm/v1/worker/gpu/spec_decode/dflash/utils.py vllm/v1/worker/gpu/spec_decode/eagle/utils.py
+commits:
+  3b9a9b9916 Abhinand B: [SpecDecode] Reclaim duplicate DFlash/Eagle embed+lm_head VRAM at PP=1 and enable FP8 draft lm_head on DFlash
+  c2e73ba33c Abhinand B: qwen4 rdna4: fused MoE block kernels + fp8_per_tensor draft lm_head + kv empty_cache
+
+diff --git a/vllm/config/speculative.py b/vllm/config/speculative.py
+index ef8c22d516..33122c1075 100644
+--- a/vllm/config/speculative.py
++++ b/vllm/config/speculative.py
+@@ -530,7 +530,7 @@ class SpeculativeConfig:
+     If `None`, use the value from the draft model's Hugging Face config."""
+ 
+     # Advanced control
+-    draft_lm_head_quantization: Literal["fp8", "nvfp4"] | None = None
++    draft_lm_head_quantization: Literal["fp8", "fp8_per_tensor", "nvfp4"] | None = None
+     """Quantize the drafter's copy of a target lm_head it shares (EAGLE, MTP
+     and DeepSeek-V4/V4.1 DSpark), or, with "fp8", the Muse Spark DSpark
+     drafter's own lm_head and Markov head on ROCm. "fp8" uses per-row weight
+diff --git a/vllm/model_executor/layers/quantization/online/lm_head.py b/vllm/model_executor/layers/quantization/online/lm_head.py
+index 57bb87301e..b488896d92 100644
+--- a/vllm/model_executor/layers/quantization/online/lm_head.py
++++ b/vllm/model_executor/layers/quantization/online/lm_head.py
+@@ -22,6 +22,7 @@ from vllm.model_executor.kernels.linear import (
+ )
+ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+ from vllm.model_executor.layers.quantization.online.fp8 import (
++    Fp8PerTensorOnlineLinearMethod,
+     Fp8PtpcOnlineLinearMethod,
+     OnlineLinearBase,
+ )
+@@ -258,11 +259,14 @@ class OnlineLMHeadMethodBase(OnlineLinearBase):
+ 
+ _LM_HEAD_METHODS: dict[str, type[OnlineLinearBase]] = {
+     "fp8": Fp8PtpcOnlineLinearMethod,
++    "fp8_per_tensor": Fp8PerTensorOnlineLinearMethod,
+     "nvfp4": Nvfp4WeightOnlyOnlineLinearMethod,
+ }
+ 
+ 
+-def lm_head_quant_method(quantization: Literal["fp8", "nvfp4"]) -> OnlineLinearBase:
++def lm_head_quant_method(
++    quantization: Literal["fp8", "fp8_per_tensor", "nvfp4"],
++) -> OnlineLinearBase:
+     """The online method of a `quantization` lm_head, for a drafter that builds
+     its own head quantized (`ParallelLMHead(..., quant_method=...)`) instead of
+     sharing the target's."""
+@@ -318,7 +322,8 @@ _SOURCES: WeakKeyDictionary[Module, tuple[ParallelLMHead, str]] = WeakKeyDiction
+ 
+ 
+ def quantized_lm_head_copy(
+-    lm_head: ParallelLMHead, quantization: Literal["fp8", "nvfp4"]
++    lm_head: ParallelLMHead,
++    quantization: Literal["fp8", "fp8_per_tensor", "nvfp4"],
+ ) -> ParallelLMHead:
+     """A ParallelLMHead holding this rank's shard of `lm_head`, quantized.
+ 
+diff --git a/vllm/model_executor/models/qwen3_dflash.py b/vllm/model_executor/models/qwen3_dflash.py
+index ed1e08a860..bfdf69d9da 100644
+--- a/vllm/model_executor/models/qwen3_dflash.py
++++ b/vllm/model_executor/models/qwen3_dflash.py
+@@ -484,11 +484,19 @@ class DFlashQwen3Model(nn.Module):
+ 
+         current_vllm_config = get_current_vllm_config()
+ 
+-        self.embed_tokens = VocabParallelEmbedding(
+-            self.config.vocab_size,
+-            self.config.hidden_size,
+-            prefix=maybe_prefix(prefix, "embed_tokens"),
+-        )
++        # Avoid allocating a ~1 GiB duplicate embedding table at PP=1 when the
++        # draft checkpoint declares has_embed_tokens=False (shared from target).
++        if (
++            getattr(self.config, "has_embed_tokens", True) is False
++            and vllm_config.parallel_config.pipeline_parallel_size == 1
++        ):
++            self.embed_tokens = None
++        else:
++            self.embed_tokens = VocabParallelEmbedding(
++                self.config.vocab_size,
++                self.config.hidden_size,
++                prefix=maybe_prefix(prefix, "embed_tokens"),
++            )
+ 
+         # Masked query slots are fed to the draft as `mask_token_id`. Most DFlash
+         # checkpoints will have the mask embedding in the vocabulary embedding table
+@@ -898,20 +906,29 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
+         )
+ 
+         logit_scale = getattr(self.config, "logit_scale", 1.0)
+-        self.lm_head = ParallelLMHead(
+-            self.config.draft_vocab_size,
+-            self.config.hidden_size,
+-            quant_config=(
+-                get_draft_quant_config(vllm_config)
+-                if getattr(self.config, "has_own_lm_head", False)
+-                else None
+-            ),
+-            prefix=maybe_prefix(prefix, "lm_head"),
+-        )
++        target_vocab_size = vllm_config.model_config.get_vocab_size()
++        # Avoid allocating a ~1 GiB duplicate lm_head at PP=1 when the drafter
++        # shares the target lm_head (bound in load_dflash_model).
++        if (
++            not getattr(self.config, "has_own_lm_head", False)
++            and self.config.draft_vocab_size == target_vocab_size
++            and vllm_config.parallel_config.pipeline_parallel_size == 1
++        ):
++            self.lm_head = None
++        else:
++            self.lm_head = ParallelLMHead(
++                self.config.draft_vocab_size,
++                self.config.hidden_size,
++                quant_config=(
++                    get_draft_quant_config(vllm_config)
++                    if getattr(self.config, "has_own_lm_head", False)
++                    else None
++                ),
++                prefix=maybe_prefix(prefix, "lm_head"),
++            )
+         self.logits_processor = LogitsProcessor(
+             self.config.draft_vocab_size, scale=logit_scale
+         )
+-        target_vocab_size = vllm_config.model_config.get_vocab_size()
+         if self.config.draft_vocab_size != target_vocab_size:
+             self.draft_id_to_target_id = nn.Parameter(
+                 torch.zeros(self.config.draft_vocab_size, dtype=torch.long),
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash/config.py b/vllm/v1/worker/gpu/spec_decode/dflash/config.py
+index 9f5a099656..4ce0c8e2db 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/config.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/config.py
+@@ -21,6 +21,9 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
+     supports_watermarking = True
+     # Its context K/V is projected from the target's hidden states.
+     projects_context_kv = True
++    supported_options = DraftModelSpeculatorConfig.supported_options | {
++        "draft_lm_head_quantization",
++    }
+ 
+     def pcp_unsupported_reason(self, parallel_config: "ParallelConfig") -> str | None:
+         from vllm.v1.worker.gpu.spec_decode.dflash2.config import (
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
+index 87851aef20..4d1e9d42fc 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/utils.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import torch
+ import torch.nn as nn
+ 
+ from vllm.config import VllmConfig, replace
+@@ -9,6 +10,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
+     _should_share,
+     get_target_lm_head,
+     maybe_share_target_embed,
++    share_target_lm_head,
+ )
+ 
+ 
+@@ -60,16 +62,13 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
+     maybe_share_target_embed(dflash_model, draft_inner, target_inner)
+ 
+     target_lm_head = get_target_lm_head(target_model, target_language_model)
+-    draft_lm_head = getattr(dflash_model, "lm_head", None)
+-    if (
+-        target_lm_head is not None
+-        and not getattr(dflash_model.config, "has_own_lm_head", False)
+-        and _should_share(
+-            dflash_model, "has_own_lm_head", draft_lm_head, target_lm_head
+-        )
+-    ):
+-        if draft_lm_head is not None:
+-            del dflash_model.lm_head
+-        dflash_model.lm_head = target_lm_head
++    share_target_lm_head(
++        dflash_model,
++        target_lm_head,
++        speculative_config.draft_lm_head_quantization,
++        can_share=not getattr(dflash_model.config, "has_own_lm_head", False),
++    )
++    if torch.cuda.is_available():
++        torch.cuda.empty_cache()
+ 
+     return dflash_model
+diff --git a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
+index bea6da875d..8fe2b9b4d0 100644
+--- a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
+@@ -45,7 +45,7 @@ def _should_share(eagle: nn.Module, flag: str, draft, target) -> bool:
+ def share_target_lm_head(
+     draft_model: nn.Module,
+     target_lm_head: nn.Module | None,
+-    quantization: Literal["fp8", "nvfp4"] | None,
++    quantization: Literal["fp8", "fp8_per_tensor", "nvfp4"] | None,
+     can_share: bool = True,
+ ) -> nn.Module | None:
+     """Install the target lm_head, or its quantized copy, on a drafter that
+@@ -171,4 +171,9 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
+                 if hasattr(module, "topk_indices_buffer"):
+                     module.topk_indices_buffer = target_buffer
+ 
++    # Release freed duplicate embed_tokens / lm_head buffers immediately so
++    # subsequent encoder warmup and KV cache allocation see full free VRAM.
++    if torch.cuda.is_available():
++        torch.cuda.empty_cache()
++
+     return eagle_model

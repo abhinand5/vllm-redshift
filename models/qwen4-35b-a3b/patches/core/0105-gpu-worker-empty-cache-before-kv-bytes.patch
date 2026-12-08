@@ -1,0 +1,18 @@
+redshift patch: core/0105-gpu-worker-empty-cache-before-kv-bytes.patch
+cut from: ad1d7b4053..c2e73ba33c -- vllm/v1/worker/gpu_worker.py
+commits:
+  c2e73ba33c Abhinand B: qwen4 rdna4: fused MoE block kernels + fp8_per_tensor draft lm_head + kv empty_cache
+
+diff --git a/vllm/v1/worker/gpu_worker.py b/vllm/v1/worker/gpu_worker.py
+index d19ffcdb4e..c137e04fc7 100644
+--- a/vllm/v1/worker/gpu_worker.py
++++ b/vllm/v1/worker/gpu_worker.py
+@@ -734,6 +734,8 @@ class Worker(WorkerBase):
+                     randomize_inputs=self.randomize_dummy_inputs
+                 )
+                 self._reserve_dbo_workspaces()
++            gc.collect()
++            torch.cuda.empty_cache()
+ 
+             msg = (
+                 f"Initial free memory {format_gib(self.init_snapshot.free_memory)} "

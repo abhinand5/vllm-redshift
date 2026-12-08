@@ -6,6 +6,7 @@ DOCKER_ARGS=(--device /dev/kfd --device /dev/dri --group-add video --security-op
   --shm-size 8g -p "127.0.0.1:$PORT:$PORT" -e HIP_VISIBLE_DEVICES=0 -e ROCR_VISIBLE_DEVICES=0
   -e ROCPROFILER_REGISTER_ENABLED=0
   -v "$MODEL_DIR":/model:ro -v redshift-cache:/root/.cache)
+[ -n "${DRAFT_DIR:-}" ] && [ -d "$DRAFT_DIR" ] && DOCKER_ARGS+=(-v "$DRAFT_DIR":/draft:ro)
 # Opt-in and tuning flags set on the host (VLLM_INKLING2_*, VLLM_ADAPTIVE_VERIFICATION_*) pass into the container, e.g.
 # VLLM_INKLING2_FP8_LM_HEAD=1 scripts/serve.sh inkling2-mini. See docs/models/<model>.md.
 while read -r _v; do [ -n "$_v" ] && DOCKER_ARGS+=(-e "$_v"); done < <(compgen -e | grep -E '^(VLLM_INKLING2_|VLLM_ADAPTIVE_VERIFICATION_)')

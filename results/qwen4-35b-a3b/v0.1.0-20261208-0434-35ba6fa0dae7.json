@@ -1,0 +1,38 @@
+{
+ "meta": {
+  "version": "v0.1.0",
+  "image": "35ba6fa0dae7",
+  "patches": "core/0101-rocm-rdna4-gpu-max-hw-queues.patch core/0102-engram-allow-disk-offload-rocm.patch core/0103-spec-decode-dflash-and-eagle-vram-sharing.patch core/0104-rocm-r9700-fp8-moe-e256-n512-config.patch model/0201-qwen4-amd-gfx1201-exl3-ple-mtp-dflash2.patch",
+  "vllm_commit": "ad1d7b40531aad1947864300a96edcfa13918985",
+  "kv_pool": "GPU KV cache size: 80,776 tokens, Maximum concurrency for 65,536 tokens per request: 1.23x",
+  "opts": ""
+ },
+ "time": "2026-12-08 04:35",
+ "chat_391": true,
+ "tool_call": true,
+ "decode_story": {
+  "tokens": 512,
+  "ttft_s": 0.093,
+  "decode_tok_s": 94.9
+ },
+ "decode_code": {
+  "tokens": 512,
+  "ttft_s": 0.083,
+  "decode_tok_s": 109.1
+ },
+ "decode_explain": {
+  "tokens": 512,
+  "ttft_s": 0.329,
+  "decode_tok_s": 103.8
+ },
+ "prefill_4k": {
+  "prompt_tokens": 3562,
+  "ttft_s": 2.1,
+  "prefill_tok_s": 1693
+ },
+ "prefill_16k": {
+  "prompt_tokens": 14171,
+  "ttft_s": 7.48,
+  "prefill_tok_s": 1895
+ }
+}

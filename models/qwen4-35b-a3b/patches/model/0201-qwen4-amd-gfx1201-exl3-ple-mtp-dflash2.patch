@@ -1,0 +1,3698 @@
+redshift patch: model/0201-qwen4-amd-gfx1201-exl3-ple-mtp-dflash2.patch
+cut from: ad1d7b4053..c2e73ba33c -- CMakeLists.txt setup.py csrc/qwen4_exp vllm/model_executor/models/config.py vllm/models/qwen4_exp
+commits:
+  7854829f13 Abhinand B: [Qwen4][RDNA4] Add native EXL3 MoE HIP kernels, mmap disk-offload PLE, MTP PP=1 sharing, and DFlash2 taps
+  8d77c4f087 Abhinand B: [Qwen4][RDNA4] Add 16 KB LDS grouped-expert EXL3 verify kernels (M=3..32) and halve prefill scratch VRAM
+  e42e908fe4 Abhinand B: [Qwen4][RDNA4] Add native Triton QAT NVFP4 KV cache (--kv-cache-dtype nvfp4) to AMD QSA
+  c2e73ba33c Abhinand B: qwen4 rdna4: fused MoE block kernels + fp8_per_tensor draft lm_head + kv empty_cache
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 67876e58aa..c77b41170e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1409,6 +1409,19 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
+   if(VLLM_ROCM_HAS_GFX11)
+     target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_GFX11)
+   endif()
++
++  # Native RDNA4 (gfx1201) EXL3 QTIP (mul1) Fused-MoE + mmap PLE extension.
++  if("gfx1201" IN_LIST VLLM_GPU_ARCHES)
++    define_extension_target(
++      _qwen4_exl3_rdna4
++      DESTINATION vllm
++      LANGUAGE ${VLLM_GPU_LANG}
++      SOURCES "csrc/qwen4_exp/exl3_moe_rdna4.cu"
++      COMPILE_FLAGS ${VLLM_GPU_FLAGS} -ffast-math
++      ARCHITECTURES "gfx1201"
++      USE_SABI 3
++      WITH_SOABI)
++  endif()
+ endif()
+ 
+ # Must run after the last HIP `define_extension_target` so every extension
+diff --git a/csrc/qwen4_exp/exl3_moe_rdna4.cu b/csrc/qwen4_exp/exl3_moe_rdna4.cu
+new file mode 100644
+index 0000000000..9d148b3c35
+--- /dev/null
++++ b/csrc/qwen4_exp/exl3_moe_rdna4.cu
+@@ -0,0 +1,2032 @@
++// SPDX-License-Identifier: Apache-2.0
++// Native RDNA4 (gfx1201) EXL3 QTIP (mul1 codebook, K in {5, 6}) Fused-MoE HIP kernels
++// and zero-syscall mmap PLE host gather for vllm-redshift stacked
++// [E, K/16, N/16, 16*K_bits] checkpoints.
++//
++// Attribution: The EXL3 mul1 codebook decode formula, 16x16 trellis bit-packing layout,
++// and 128-point Sylvester Hadamard butterfly follow the MIT-licensed ExLlamaV3 format
++// (https://github.com/turboderp-org/exllamav3, Copyright (c) turboderp) and QTIP (Tseng et al.).
++
++#include <hip/hip_runtime.h>
++#include <hip/hip_fp16.h>
++#include <hip/hip_bf16.h>
++#include <torch/all.h>
++#include <torch/library.h>
++#include <c10/hip/HIPGuard.h>
++#include <c10/hip/HIPStream.h>
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++#include <fcntl.h>
++#include <unistd.h>
++
++#include "core/registration.h"
++
++namespace redshift_exl3 {
++
++static constexpr float INV_SQRT_128 = 0.08838834764831845f;
++
++// ---------------------------------------------------------------------------
++// Low-level RDNA4 wave32 primitives
++// ---------------------------------------------------------------------------
++
++__device__ __forceinline__ uint32_t fshr_u32(uint32_t lo, uint32_t hi, uint32_t shift) {
++#if defined(__HIP_DEVICE_COMPILE__)
++    return __builtin_amdgcn_alignbit(hi, lo, shift & 31u);
++#else
++    return static_cast<uint32_t>((((uint64_t)hi << 32) | (uint64_t)lo) >> (shift & 31u));
++#endif
++}
++
++// Unsigned 4-byte sum + acc (0x6400 -> fp16 1024.0 + sum_bytes)
++__device__ __forceinline__ uint32_t dp4a_u8_sum(uint32_t x, uint32_t acc) {
++#if defined(__HIP_DEVICE_COMPILE__)
++    if (__builtin_amdgcn_is_invocable(__builtin_amdgcn_udot4)) {
++        return __builtin_amdgcn_udot4(x, 0x01010101u, acc, false);
++    }
++#endif
++    return acc + (x & 0xffu) + ((x >> 8) & 0xffu) + ((x >> 16) & 0xffu) + ((x >> 24) & 0xffu);
++}
++
++// Decode two mul1 (cb == 2) 16-bit trellis state indices into half2 (exact fp16 mul1 values)
++__device__ __forceinline__ __half2 decode_mul1_h2(uint32_t w0, uint32_t w1) {
++    uint32_t x0 = w0 * 0x83DCD12Du;
++    uint32_t x1 = w1 * 0x83DCD12Du;
++    uint32_t s0 = dp4a_u8_sum(x0, 0x6400u);
++    uint32_t s1 = dp4a_u8_sum(x1, 0x6400u);
++    __half h0 = __ushort_as_half(static_cast<uint16_t>(s0));
++    __half h1 = __ushort_as_half(static_cast<uint16_t>(s1));
++    __half2 k_inv = __half2half2(__ushort_as_half(0x1eee));   //  1/147.7
++    __half2 k_bias = __half2half2(__ushort_as_half(0xc931));  // -10.39
++    return __hfma2(__halves2half2(h0, h1), k_inv, k_bias);
++}
++
++// RDNA4 v_dot2_f32_f16: acc += a.x*b.x + a.y*b.y in a single cycle with FP32 accumulator!
++__device__ __forceinline__ float dot2_f32_h2(__half2 a, __half2 b, float acc) {
++#if defined(__HIP_DEVICE_COMPILE__)
++    using fp16x2 = _Float16 __attribute__((ext_vector_type(2)));
++    fp16x2 va = *reinterpret_cast<const fp16x2*>(&a);
++    fp16x2 vb = *reinterpret_cast<const fp16x2*>(&b);
++    return __builtin_amdgcn_fdot2(va, vb, acc, false);
++#else
++    return fmaf(__high2float(a), __high2float(b), fmaf(__low2float(a), __low2float(b), acc));
++#endif
++}
++
++template <int K_BITS>
++struct LaneDqMeta {
++    uint32_t idx0, idx1, idx2, sh;
++    uint32_t hi0, hi1, hi2;
++
++    __device__ __forceinline__ explicit LaneDqMeta(int lane_id) {
++        if constexpr (K_BITS == 5) {
++            idx2 = static_cast<uint32_t>(((40 * lane_id + 1319) >> 5) - 40);
++            idx1 = idx2 - 1u;
++            idx0 = idx1 ? (idx1 - 1u) : 39u;
++            sh   = static_cast<uint32_t>((24 - (lane_id << 3)) & 31);
++        } else {  // K_BITS == 6
++            idx2 = static_cast<uint32_t>(((48 * lane_id + 1583) >> 5) - 48);
++            idx1 = idx2 - 1u;
++            idx0 = idx1 ? (idx1 - 1u) : 47u;
++            sh   = (lane_id & 1) ? 0u : 16u;
++        }
++        hi0 = (idx0 >= 32u) ? 1u : 0u;
++        hi1 = (idx1 >= 32u) ? 1u : 0u;
++        hi2 = (idx2 >= 32u) ? 1u : 0u;
++    }
++};
++
++// Coalesced wave32 tile load + register shuffle: loads 40 (K=5) or 48 (K=6) uint32s
++// ONCE per wave (1.25-1.5 coalesced loads/lane instead of 3 overlapping loads/lane!).
++template <int K_BITS>
++__device__ __forceinline__ void dq_tile_mul1_coalesced(
++    const uint32_t* __restrict__ tile_u32,
++    const LaneDqMeta<K_BITS>& m,
++    int lane,
++    __half2& d0, __half2& d1, __half2& d2, __half2& d3
++) {
++    constexpr int EXTRA = 8 * K_BITS - 32;  // 8 for K=5, 16 for K=6
++    const uint32_t t_lo = tile_u32[lane];
++    const uint32_t t_hi = (lane < EXTRA) ? tile_u32[32 + lane] : 0u;
++
++    const uint32_t a0 = __shfl(t_lo, static_cast<int>(m.idx0 & 31u), 32);
++    const uint32_t b0 = __shfl(t_hi, static_cast<int>(m.idx0 & 31u), 32);
++    const uint32_t u0 = m.hi0 ? b0 : a0;
++
++    const uint32_t a1 = __shfl(t_lo, static_cast<int>(m.idx1 & 31u), 32);
++    const uint32_t b1 = __shfl(t_hi, static_cast<int>(m.idx1 & 31u), 32);
++    const uint32_t u1 = m.hi1 ? b1 : a1;
++
++    const uint32_t a2 = __shfl(t_lo, static_cast<int>(m.idx2 & 31u), 32);
++    const uint32_t b2 = __shfl(t_hi, static_cast<int>(m.idx2 & 31u), 32);
++    const uint32_t u2 = m.hi2 ? b2 : a2;
++
++    const uint32_t lo  = fshr_u32(u2, u1, m.sh);
++    const uint32_t mid = fshr_u32(u1, u0, m.sh);
++
++    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
++    if constexpr (K_BITS == 5) {
++        const uint32_t m0 = fshr_u32(lo, mid, 20);
++        w7 = lo & 0xffffu;
++        w6 = (lo >> 5) & 0xffffu;
++        w5 = (lo >> 10) & 0xffffu;
++        w4 = (lo >> 15) & 0xffffu;
++        w3 = m0 & 0xffffu;
++        w2 = (m0 >> 5) & 0xffffu;
++        w1 = (m0 >> 10) & 0xffffu;
++        w0 = (m0 >> 15) & 0xffffu;
++    } else {  // K_BITS == 6
++        const uint32_t m0 = fshr_u32(lo, mid, 18);
++        w7 = lo & 0xffffu;
++        w6 = (lo >> 6) & 0xffffu;
++        w5 = (lo >> 12) & 0xffffu;
++        w4 = m0 & 0xffffu;
++        w3 = (m0 >> 6) & 0xffffu;
++        w2 = (m0 >> 12) & 0xffffu;
++        w1 = (mid >> 4) & 0xffffu;
++        w0 = (mid >> 10) & 0xffffu;
++    }
++    d0 = decode_mul1_h2(w0, w1);
++    d1 = decode_mul1_h2(w2, w3);
++    d2 = decode_mul1_h2(w4, w5);
++    d3 = decode_mul1_h2(w6, w7);
++}
++
++template <int K_BITS>
++__device__ __forceinline__ void dq_tile_mul1(
++    const uint32_t* __restrict__ tile_u32,
++    const LaneDqMeta<K_BITS>& m,
++    __half2& d0, __half2& d1, __half2& d2, __half2& d3
++) {
++    const uint32_t u0 = tile_u32[m.idx0];
++    const uint32_t u1 = tile_u32[m.idx1];
++    const uint32_t u2 = tile_u32[m.idx2];
++    const uint32_t lo  = fshr_u32(u2, u1, m.sh);
++    const uint32_t mid = fshr_u32(u1, u0, m.sh);
++
++    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
++    if constexpr (K_BITS == 5) {
++        const uint32_t m0 = fshr_u32(lo, mid, 20);
++        w7 = lo & 0xffffu;
++        w6 = (lo >> 5) & 0xffffu;
++        w5 = (lo >> 10) & 0xffffu;
++        w4 = (lo >> 15) & 0xffffu;
++        w3 = m0 & 0xffffu;
++        w2 = (m0 >> 5) & 0xffffu;
++        w1 = (m0 >> 10) & 0xffffu;
++        w0 = (m0 >> 15) & 0xffffu;
++    } else {  // K_BITS == 6
++        const uint32_t m0 = fshr_u32(lo, mid, 18);
++        w7 = lo & 0xffffu;
++        w6 = (lo >> 6) & 0xffffu;
++        w5 = (lo >> 12) & 0xffffu;
++        w4 = m0 & 0xffffu;
++        w3 = (m0 >> 6) & 0xffffu;
++        w2 = (m0 >> 12) & 0xffffu;
++        w1 = (mid >> 4) & 0xffffu;
++        w0 = (mid >> 10) & 0xffffu;
++    }
++    d0 = decode_mul1_h2(w0, w1);
++    d1 = decode_mul1_h2(w2, w3);
++    d2 = decode_mul1_h2(w4, w5);
++    d3 = decode_mul1_h2(w6, w7);
++}
++
++// 128-point normalized Sylvester Hadamard across 1 wave32 (4 floats per lane, natural order)
++__device__ __forceinline__ void had128_wave32_f4(
++    float& v0, float& v1, float& v2, float& v3, int lane_id
++) {
++    float s0 = v0 + v1;
++    float d0 = v0 - v1;
++    float s1 = v2 + v3;
++    float d1 = v2 - v3;
++    float h0 = s0 + s1;
++    float h1 = d0 + d1;
++    float h2 = s0 - s1;
++    float h3 = d0 - d1;
++
++    #pragma unroll
++    for (int mask = 1; mask < 32; mask <<= 1) {
++        float p0 = __shfl_xor(h0, mask, 32);
++        float p1 = __shfl_xor(h1, mask, 32);
++        float p2 = __shfl_xor(h2, mask, 32);
++        float p3 = __shfl_xor(h3, mask, 32);
++        float sgn = (lane_id & mask) ? -1.0f : 1.0f;
++        h0 = h0 * sgn + p0;
++        h1 = h1 * sgn + p1;
++        h2 = h2 * sgn + p2;
++        h3 = h3 * sgn + p3;
++    }
++    v0 = h0 * INV_SQRT_128;
++    v1 = h1 * INV_SQRT_128;
++    v2 = h2 * INV_SQRT_128;
++    v3 = h3 * INV_SQRT_128;
++}
++
++__device__ __forceinline__ float silu_f(float x) {
++    return x / (1.0f + __expf(-x));
++}
++
++// ---------------------------------------------------------------------------
++// Kernel 1: Gate + Up Decode/Verify Kernel (parameterized by SPLIT_K in {1, 2})
++//   M == 1 -> SPLIT_K = 2 (128 WGs = 2 WG/CU on R9700, 4.5 KB LDS -> 44.5 us/L!)
++//   M >= 2 -> SPLIT_K = 1 (256..2048 WGs, 8.5 KB LDS -> 498-569 GB/s + L3 hits!)
++// ---------------------------------------------------------------------------
++template <int K_BITS, int SPLIT_K>
++__global__ __launch_bounds__(256)
++void exl3_moe_gate_up_decode_kernel(
++    const __hip_bfloat16* __restrict__ x,
++    const int64_t* __restrict__ topk_ids,
++    const uint16_t* __restrict__ gate_trellis,
++    const __half* __restrict__ gate_suh,
++    const __half* __restrict__ gate_svh,
++    const uint16_t* __restrict__ up_trellis,
++    const __half* __restrict__ up_suh,
++    const __half* __restrict__ up_svh,
++    float* __restrict__ out_gate_up,  // [M * topk, 2, SPLIT_K, N]
++    int K,
++    int N,
++    int topk
++) {
++    constexpr int TILE_U32 = 8 * K_BITS;
++    const int seg = blockIdx.x;                  // 0 .. N/128 - 1
++    const int proj_ks = blockIdx.y;              // proj * SPLIT_K + ks
++    const int proj = proj_ks / SPLIT_K;          // 0 = gate, 1 = up
++    const int ks_idx = proj_ks - proj * SPLIT_K; // 0 .. SPLIT_K - 1
++    const int mt = blockIdx.z;                   // m * topk + slot
++    const int m = mt / topk;
++
++    const int tid = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++
++    const int64_t e = topk_ids[mt];
++    const uint16_t* trellis_base = (proj == 0 ? gate_trellis : up_trellis);
++    const __half* suh_base = (proj == 0 ? gate_suh : up_suh);
++    const __half* svh_base = (proj == 0 ? gate_svh : up_svh);
++
++    const int k_tiles = K >> 4;
++    const int n_tiles = N >> 4;
++    const int k_part = K / SPLIT_K;
++    const int k_start = ks_idx * k_part;
++    const int kt_start = k_start >> 4;
++    const int kt_count = k_part >> 4;
++
++    const size_t expert_u32_stride = (size_t)k_tiles * (size_t)n_tiles * (size_t)TILE_U32;
++    const uint32_t* e_trellis = reinterpret_cast<const uint32_t*>(trellis_base) + (size_t)e * expert_u32_stride;
++    const __half* e_suh = suh_base + (size_t)e * K + k_start;
++    const __half* e_svh = svh_base + (size_t)e * N + seg * 128;
++    const __hip_bfloat16* x_part = x + (size_t)m * K + k_start;
++
++    extern __shared__ __half smem_h[];
++    __half* sh_x = smem_h;                                         // [k_part] fp16 (half LDS!)
++    float* sh_out = reinterpret_cast<float*>(smem_h + k_part);     // [128] fp32
++
++    // 1. Prologue: H128(x * suh) for this K-slice -> store packed half2 into LDS
++    const int n_k_segs = k_part >> 7;
++    for (int ks = warp; ks < n_k_segs; ks += 8) {
++        const int base = ks * 128 + lane * 4;
++        float v0 = __bfloat162float(x_part[base + 0]) * __half2float(e_suh[base + 0]);
++        float v1 = __bfloat162float(x_part[base + 1]) * __half2float(e_suh[base + 1]);
++        float v2 = __bfloat162float(x_part[base + 2]) * __half2float(e_suh[base + 2]);
++        float v3 = __bfloat162float(x_part[base + 3]) * __half2float(e_suh[base + 3]);
++        had128_wave32_f4(v0, v1, v2, v3, lane);
++        *reinterpret_cast<__half2*>(&sh_x[base + 0]) = __floats2half2_rn(v0, v1);
++        *reinterpret_cast<__half2*>(&sh_x[base + 2]) = __floats2half2_rn(v2, v3);
++    }
++    __syncthreads();
++
++    // 2. Main K-loop: coalesced wave32 trellis load + RDNA4 v_dot2_f32_f16!
++    const int n_tile = seg * 8 + warp;
++    const LaneDqMeta<K_BITS> dq_meta(lane);
++    const int r0_off = (lane & 3) << 1;
++    const int col0 = ((lane >> 3) << 1) + ((lane >> 2) & 1);
++    const int col1 = col0 + 8;
++
++    float acc0 = 0.0f;
++    float acc1 = 0.0f;
++
++    const size_t k_tile_u32_stride = (size_t)n_tiles * (size_t)TILE_U32;
++    const uint32_t* tile_ptr = e_trellis + ((size_t)kt_start * (size_t)n_tiles + (size_t)n_tile) * (size_t)TILE_U32;
++
++    for (int kt = 0; kt < kt_count; ++kt) {
++        __half2 d0, d1, d2, d3;
++        dq_tile_mul1_coalesced<K_BITS>(tile_ptr, dq_meta, lane, d0, d1, d2, d3);
++        tile_ptr += k_tile_u32_stride;
++
++        const int kb = (kt << 4) + r0_off;
++        const __half2 x01 = *reinterpret_cast<const __half2*>(&sh_x[kb]);
++        const __half2 x23 = *reinterpret_cast<const __half2*>(&sh_x[kb + 8]);
++
++        acc0 = dot2_f32_h2(x01, d0, acc0);
++        acc0 = dot2_f32_h2(x23, d1, acc0);
++        acc1 = dot2_f32_h2(x01, d2, acc1);
++        acc1 = dot2_f32_h2(x23, d3, acc1);
++    }
++
++    acc0 += __shfl_xor(acc0, 1, 32);
++    acc0 += __shfl_xor(acc0, 2, 32);
++    acc1 += __shfl_xor(acc1, 1, 32);
++    acc1 += __shfl_xor(acc1, 2, 32);
++
++    if ((lane & 3) == 0) {
++        sh_out[warp * 16 + col0] = acc0;
++        sh_out[warp * 16 + col1] = acc1;
++    }
++    __syncthreads();
++
++    if (warp == 0) {
++        const int base = lane * 4;
++        float v0 = sh_out[base + 0];
++        float v1 = sh_out[base + 1];
++        float v2 = sh_out[base + 2];
++        float v3 = sh_out[base + 3];
++        had128_wave32_f4(v0, v1, v2, v3, lane);
++        float* dst = out_gate_up + (((size_t)mt * 2 + (size_t)proj) * (size_t)SPLIT_K + (size_t)ks_idx) * (size_t)N + seg * 128 + base;
++        dst[0] = v0 * __half2float(e_svh[base + 0]);
++        dst[1] = v1 * __half2float(e_svh[base + 1]);
++        dst[2] = v2 * __half2float(e_svh[base + 2]);
++        dst[3] = v3 * __half2float(e_svh[base + 3]);
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Kernel 2: Fused Split-K-Reduce + SwiGLU + Down Decode/Verify Kernel
++// ---------------------------------------------------------------------------
++template <int K_BITS, int SPLIT_K>
++__global__ __launch_bounds__(256)
++void exl3_moe_swiglu_down_decode_kernel(
++    const float* __restrict__ gate_up,     // [M * topk, 2, SPLIT_K, K_down]
++    const int64_t* __restrict__ topk_ids,
++    const float* __restrict__ topk_weights,
++    const uint16_t* __restrict__ down_trellis,
++    const __half* __restrict__ down_suh,
++    const __half* __restrict__ down_svh,
++    float* __restrict__ out_per_slot,      // [M * topk, N_down]
++    int K_down,
++    int N_down,
++    int topk
++) {
++    constexpr int TILE_U32 = 8 * K_BITS;
++    const int seg = blockIdx.x;
++    const int slot = blockIdx.y;
++    const int m = blockIdx.z;
++    const int mt = m * topk + slot;
++
++    const int tid = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++
++    const int64_t e = topk_ids[mt];
++    const float rw = topk_weights[mt];
++
++    const int k_tiles = K_down >> 4;
++    const int n_tiles = N_down >> 4;
++    const size_t expert_u32_stride = (size_t)k_tiles * (size_t)n_tiles * (size_t)TILE_U32;
++    const uint32_t* e_trellis = reinterpret_cast<const uint32_t*>(down_trellis) + (size_t)e * expert_u32_stride;
++    const __half* e_suh = down_suh + (size_t)e * K_down;
++    const __half* e_svh = down_svh + (size_t)e * N_down + seg * 128;
++
++    const float* g_base = gate_up + ((size_t)mt * 2 + 0) * (size_t)SPLIT_K * (size_t)K_down;
++    const float* u_base = gate_up + ((size_t)mt * 2 + 1) * (size_t)SPLIT_K * (size_t)K_down;
++
++    extern __shared__ __half smem_h[];
++    __half* sh_a = smem_h;
++    float* sh_out = reinterpret_cast<float*>(smem_h + K_down);
++
++    const int n_k_segs = K_down >> 7;
++    for (int ks = warp; ks < n_k_segs; ks += 8) {
++        const int base = ks * 128 + lane * 4;
++        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
++        float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
++        #pragma unroll
++        for (int sp = 0; sp < SPLIT_K; ++sp) {
++            const size_t off = (size_t)sp * (size_t)K_down + base;
++            g0 += g_base[off + 0]; g1 += g_base[off + 1]; g2 += g_base[off + 2]; g3 += g_base[off + 3];
++            u0 += u_base[off + 0]; u1 += u_base[off + 1]; u2 += u_base[off + 2]; u3 += u_base[off + 3];
++        }
++        float v0 = silu_f(g0) * u0 * __half2float(e_suh[base + 0]);
++        float v1 = silu_f(g1) * u1 * __half2float(e_suh[base + 1]);
++        float v2 = silu_f(g2) * u2 * __half2float(e_suh[base + 2]);
++        float v3 = silu_f(g3) * u3 * __half2float(e_suh[base + 3]);
++        had128_wave32_f4(v0, v1, v2, v3, lane);
++        *reinterpret_cast<__half2*>(&sh_a[base + 0]) = __floats2half2_rn(v0, v1);
++        *reinterpret_cast<__half2*>(&sh_a[base + 2]) = __floats2half2_rn(v2, v3);
++    }
++    __syncthreads();
++
++    const int n_tile = seg * 8 + warp;
++    const LaneDqMeta<K_BITS> dq_meta(lane);
++    const int r0_off = (lane & 3) << 1;
++    const int col0 = ((lane >> 3) << 1) + ((lane >> 2) & 1);
++    const int col1 = col0 + 8;
++
++    float acc0 = 0.0f;
++    float acc1 = 0.0f;
++
++    const size_t k_tile_u32_stride = (size_t)n_tiles * (size_t)TILE_U32;
++    const uint32_t* tile_ptr = e_trellis + (size_t)n_tile * (size_t)TILE_U32;
++
++    for (int kt = 0; kt < k_tiles; ++kt) {
++        __half2 d0, d1, d2, d3;
++        dq_tile_mul1_coalesced<K_BITS>(tile_ptr, dq_meta, lane, d0, d1, d2, d3);
++        tile_ptr += k_tile_u32_stride;
++
++        const int kb = (kt << 4) + r0_off;
++        const __half2 a01 = *reinterpret_cast<const __half2*>(&sh_a[kb]);
++        const __half2 a23 = *reinterpret_cast<const __half2*>(&sh_a[kb + 8]);
++
++        acc0 = dot2_f32_h2(a01, d0, acc0);
++        acc0 = dot2_f32_h2(a23, d1, acc0);
++        acc1 = dot2_f32_h2(a01, d2, acc1);
++        acc1 = dot2_f32_h2(a23, d3, acc1);
++    }
++
++    acc0 += __shfl_xor(acc0, 1, 32);
++    acc0 += __shfl_xor(acc0, 2, 32);
++    acc1 += __shfl_xor(acc1, 1, 32);
++    acc1 += __shfl_xor(acc1, 2, 32);
++
++    if ((lane & 3) == 0) {
++        sh_out[warp * 16 + col0] = acc0;
++        sh_out[warp * 16 + col1] = acc1;
++    }
++    __syncthreads();
++
++    if (warp == 0) {
++        const int base = lane * 4;
++        float v0 = sh_out[base + 0];
++        float v1 = sh_out[base + 1];
++        float v2 = sh_out[base + 2];
++        float v3 = sh_out[base + 3];
++        had128_wave32_f4(v0, v1, v2, v3, lane);
++        float* dst = out_per_slot + (size_t)mt * (size_t)N_down + seg * 128 + base;
++        dst[0] = v0 * __half2float(e_svh[base + 0]) * rw;
++        dst[1] = v1 * __half2float(e_svh[base + 1]) * rw;
++        dst[2] = v2 * __half2float(e_svh[base + 2]) * rw;
++        dst[3] = v3 * __half2float(e_svh[base + 3]) * rw;
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Kernel 2b: 16 KB LDS Grouped-Expert Verify Kernels (2 <= M <= 32, S <= 256)
++//   Groups up to 4 routed slots sharing the same expert so each 16x16 EXL3
++//   trellis tile is loaded & QTIP-decoded ONCE per group while keeping LDS
++//   <= 16 KB (4 WG/CU occupancy on RDNA4) and 100% HIP-graph capturable.
++// ---------------------------------------------------------------------------
++static constexpr int MAX_GROUP_SLOTS = 256;
++
++__global__ __launch_bounds__(256)
++void exl3_group_slots_kernel(
++    const int64_t* __restrict__ topk_ids,
++    int32_t* __restrict__ grp_expert,  // [S]
++    int32_t* __restrict__ grp_cnt,     // [S] (0 for unused tail groups)
++    int32_t* __restrict__ grp_mts,     // [S * 4]
++    int S,
++    int E
++) {
++    const int tid = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++
++    __shared__ int sh_cnt[256];
++    __shared__ int sh_pos[MAX_GROUP_SLOTS];
++    __shared__ int sh_grp_off[256];
++    __shared__ int sh_warp_tot[8];
++
++    sh_cnt[tid] = 0;
++    if (tid < S) {
++        grp_cnt[tid] = 0;
++    }
++    __syncthreads();
++
++    int my_e = 0;
++    if (tid < S) {
++        my_e = static_cast<int>(topk_ids[tid]);
++        sh_pos[tid] = atomicAdd(&sh_cnt[my_e], 1);
++    }
++    __syncthreads();
++
++    const int ng = (tid < E) ? ((sh_cnt[tid] + 3) >> 2) : 0;
++    int scan = ng;
++    #pragma unroll
++    for (int d = 1; d < 32; d <<= 1) {
++        const int prev = __shfl_up(scan, d, 32);
++        if (lane >= d) scan += prev;
++    }
++    if (lane == 31) {
++        sh_warp_tot[warp] = scan;
++    }
++    __syncthreads();
++
++    if (warp == 0) {
++        int wt = (lane < 8) ? sh_warp_tot[lane] : 0;
++        #pragma unroll
++        for (int d = 1; d < 8; d <<= 1) {
++            const int prev = __shfl_up(wt, d, 32);
++            if (lane >= d) wt += prev;
++        }
++        if (lane < 8) sh_warp_tot[lane] = wt;
++    }
++    __syncthreads();
++
++    const int warp_base = (warp == 0) ? 0 : sh_warp_tot[warp - 1];
++    const int exc = warp_base + scan - ng;
++    sh_grp_off[tid] = exc;
++
++    if (tid < E && ng > 0) {
++        const int total_c = sh_cnt[tid];
++        for (int j = 0; j < ng; ++j) {
++            const int g = exc + j;
++            const int rem = total_c - j * 4;
++            grp_expert[g] = tid;
++            grp_cnt[g] = (rem > 4) ? 4 : rem;
++        }
++    }
++    __syncthreads();
++
++    if (tid < S) {
++        const int p = sh_pos[tid];
++        const int g = sh_grp_off[my_e] + (p >> 2);
++        const int sub = p & 3;
++        grp_mts[g * 4 + sub] = tid;
++    }
++}
++
++template <int K_BITS>
++__global__ __launch_bounds__(256)
++void exl3_moe_gate_up_grouped_kernel(
++    const __hip_bfloat16* __restrict__ x,
++    const int32_t* __restrict__ grp_expert,
++    const int32_t* __restrict__ grp_cnt,
++    const int32_t* __restrict__ grp_mts,
++    const uint16_t* __restrict__ gate_trellis,
++    const __half* __restrict__ gate_suh,
++    const __half* __restrict__ gate_svh,
++    const uint16_t* __restrict__ up_trellis,
++    const __half* __restrict__ up_suh,
++    const __half* __restrict__ up_svh,
++    float* __restrict__ out_gate_up,  // [M * topk, 2, N]
++    int K,
++    int N,
++    int topk
++) {
++    const int g = blockIdx.z;
++    const int cnt = grp_cnt[g];
++    if (cnt == 0) return;
++
++    constexpr int TILE_U32 = 8 * K_BITS;
++    const int seg = blockIdx.x;   // 0 .. N/128 - 1
++    const int proj = blockIdx.y;  // 0 = gate, 1 = up
++
++    const int tid = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++
++    const int e = grp_expert[g];
++    int mt_ids[4];
++    int m_ids[4];
++    #pragma unroll
++    for (int c = 0; c < 4; ++c) {
++        const int mt = (c < cnt) ? grp_mts[g * 4 + c] : 0;
++        mt_ids[c] = mt;
++        m_ids[c] = mt / topk;
++    }
++
++    const uint16_t* trellis_base = (proj == 0 ? gate_trellis : up_trellis);
++    const __half* suh_base = (proj == 0 ? gate_suh : up_suh);
++    const __half* svh_base = (proj == 0 ? gate_svh : up_svh);
++
++    const int k_tiles = K >> 4;
++    const int n_tiles = N >> 4;
++    const size_t expert_u32_stride = (size_t)k_tiles * (size_t)n_tiles * (size_t)TILE_U32;
++    const uint32_t* e_trellis = reinterpret_cast<const uint32_t*>(trellis_base) + (size_t)e * expert_u32_stride;
++    const __half* e_suh = suh_base + (size_t)e * K;
++    const __half* e_svh = svh_base + (size_t)e * N + seg * 128;
++
++    // 16 KB LDS for sh_x[4][K] (aliased by sh_out[4][128] floats in epilogue -> 4 WG/CU!)
++    extern __shared__ __half smem_h[];
++    __half* sh_x = smem_h;
++
++    const int n_k_segs = K >> 7;
++    for (int ks = warp; ks < n_k_segs; ks += 8) {
++        const int base = ks * 128 + lane * 4;
++        const float su0 = __half2float(e_suh[base + 0]);
++        const float su1 = __half2float(e_suh[base + 1]);
++        const float su2 = __half2float(e_suh[base + 2]);
++        const float su3 = __half2float(e_suh[base + 3]);
++        for (int c = 0; c < cnt; ++c) {
++            const __hip_bfloat16* xc = x + (size_t)m_ids[c] * K + base;
++            float v0 = __bfloat162float(xc[0]) * su0;
++            float v1 = __bfloat162float(xc[1]) * su1;
++            float v2 = __bfloat162float(xc[2]) * su2;
++            float v3 = __bfloat162float(xc[3]) * su3;
++            had128_wave32_f4(v0, v1, v2, v3, lane);
++            *reinterpret_cast<__half2*>(&sh_x[c * K + base + 0]) = __floats2half2_rn(v0, v1);
++            *reinterpret_cast<__half2*>(&sh_x[c * K + base + 2]) = __floats2half2_rn(v2, v3);
++        }
++    }
++    __syncthreads();
++
++    const int n_tile = seg * 8 + warp;
++    const LaneDqMeta<K_BITS> dq_meta(lane);
++    const int r0_off = (lane & 3) << 1;
++    const int col0 = ((lane >> 3) << 1) + ((lane >> 2) & 1);
++    const int col1 = col0 + 8;
++
++    float a0_0 = 0.0f, a1_0 = 0.0f;
++    float a0_1 = 0.0f, a1_1 = 0.0f;
++    float a0_2 = 0.0f, a1_2 = 0.0f;
++    float a0_3 = 0.0f, a1_3 = 0.0f;
++
++    const size_t k_tile_u32_stride = (size_t)n_tiles * (size_t)TILE_U32;
++    const uint32_t* tile_ptr = e_trellis + (size_t)n_tile * (size_t)TILE_U32;
++
++    if (cnt == 1) {
++        for (int kt = 0; kt < k_tiles; ++kt) {
++            __half2 d0, d1, d2, d3;
++            dq_tile_mul1_coalesced<K_BITS>(tile_ptr, dq_meta, lane, d0, d1, d2, d3);
++            tile_ptr += k_tile_u32_stride;
++            const int kb = (kt << 4) + r0_off;
++            const __half2 x01 = *reinterpret_cast<const __half2*>(&sh_x[kb]);
++            const __half2 x23 = *reinterpret_cast<const __half2*>(&sh_x[kb + 8]);
++            a0_0 = dot2_f32_h2(x01, d0, a0_0);
++            a0_0 = dot2_f32_h2(x23, d1, a0_0);
++            a1_0 = dot2_f32_h2(x01, d2, a1_0);
++            a1_0 = dot2_f32_h2(x23, d3, a1_0);
++        }
++    } else if (cnt == 2) {
++        for (int kt = 0; kt < k_tiles; ++kt) {
++            __half2 d0, d1, d2, d3;
++            dq_tile_mul1_coalesced<K_BITS>(tile_ptr, dq_meta, lane, d0, d1, d2, d3);
++            tile_ptr += k_tile_u32_stride;
++            const int kb = (kt << 4) + r0_off;
++            const __half2 x0_01 = *reinterpret_cast<const __half2*>(&sh_x[kb]);
++            const __half2 x0_23 = *reinterpret_cast<const __half2*>(&sh_x[kb + 8]);
++            a0_0 = dot2_f32_h2(x0_01, d0, a0_0);
++            a0_0 = dot2_f32_h2(x0_23, d1, a0_0);
++            a1_0 = dot2_f32_h2(x0_01, d2, a1_0);
++            a1_0 = dot2_f32_h2(x0_23, d3, a1_0);
++
++            const __half2 x1_01 = *reinterpret_cast<const __half2*>(&sh_x[K + kb]);
++            const __half2 x1_23 = *reinterpret_cast<const __half2*>(&sh_x[K + kb + 8]);
++            a0_1 = dot2_f32_h2(x1_01, d0, a0_1);
++            a0_1 = dot2_f32_h2(x1_23, d1, a0_1);
++            a1_1 = dot2_f32_h2(x1_01, d2, a1_1);
++            a1_1 = dot2_f32_h2(x1_23, d3, a1_1);
++        }
++    } else if (cnt == 3) {
++        for (int kt = 0; kt < k_tiles; ++kt) {
++            __half2 d0, d1, d2, d3;
++            dq_tile_mul1_coalesced<K_BITS>(tile_ptr, dq_meta, lane, d0, d1, d2, d3);
++            tile_ptr += k_tile_u32_stride;
++            const int kb = (kt << 4) + r0_off;
++            const __half2 x0_01 = *reinterpret_cast<const __half2*>(&sh_x[kb]);
++            const __half2 x0_23 = *reinterpret_cast<const __half2*>(&sh_x[kb + 8]);
++            a0_0 = dot2_f32_h2(x0_01, d0, a0_0);
++            a0_0 = dot2_f32_h2(x0_23, d1, a0_0);
++            a1_0 = dot2_f32_h2(x0_01, d2, a1_0);
++            a1_0 = dot2_f32_h2(x0_23, d3, a1_0);
++
++            const __half2 x1_01 = *reinterpret_cast<const __half2*>(&sh_x[K + kb]);
++            const __half2 x1_23 = *reinterpret_cast<const __half2*>(&sh_x[K + kb + 8]);
++            a0_1 = dot2_f32_h2(x1_01, d0, a0_1);
++            a0_1 = dot2_f32_h2(x1_23, d1, a0_1);
++            a1_1 = dot2_f32_h2(x1_01, d2, a1_1);
++            a1_1 = dot2_f32_h2(x1_23, d3, a1_1);
++
++            const __half2 x2_01 = *reinterpret_cast<const __half2*>(&sh_x[2 * K + kb]);
++            const __half2 x2_23 = *reinterpret_cast<const __half2*>(&sh_x[2 * K + kb + 8]);
++            a0_2 = dot2_f32_h2(x2_01, d0, a0_2);
++            a0_2 = dot2_f32_h2(x2_23, d1, a0_2);
++            a1_2 = dot2_f32_h2(x2_01, d2, a1_2);
++            a1_2 = dot2_f32_h2(x2_23, d3, a1_2);
++        }
++    } else {
++        for (int kt = 0; kt < k_tiles; ++kt) {
++            __half2 d0, d1, d2, d3;
++            dq_tile_mul1_coalesced<K_BITS>(tile_ptr, dq_meta, lane, d0, d1, d2, d3);
++            tile_ptr += k_tile_u32_stride;
++            const int kb = (kt << 4) + r0_off;
++            const __half2 x0_01 = *reinterpret_cast<const __half2*>(&sh_x[kb]);
++            const __half2 x0_23 = *reinterpret_cast<const __half2*>(&sh_x[kb + 8]);
++            a0_0 = dot2_f32_h2(x0_01, d0, a0_0);
++            a0_0 = dot2_f32_h2(x0_23, d1, a0_0);
++            a1_0 = dot2_f32_h2(x0_01, d2, a1_0);
++            a1_0 = dot2_f32_h2(x0_23, d3, a1_0);
++
++            const __half2 x1_01 = *reinterpret_cast<const __half2*>(&sh_x[K + kb]);
++            const __half2 x1_23 = *reinterpret_cast<const __half2*>(&sh_x[K + kb + 8]);
++            a0_1 = dot2_f32_h2(x1_01, d0, a0_1);
++            a0_1 = dot2_f32_h2(x1_23, d1, a0_1);
++            a1_1 = dot2_f32_h2(x1_01, d2, a1_1);
++            a1_1 = dot2_f32_h2(x1_23, d3, a1_1);
++
++            const __half2 x2_01 = *reinterpret_cast<const __half2*>(&sh_x[2 * K + kb]);
++            const __half2 x2_23 = *reinterpret_cast<const __half2*>(&sh_x[2 * K + kb + 8]);
++            a0_2 = dot2_f32_h2(x2_01, d0, a0_2);
++            a0_2 = dot2_f32_h2(x2_23, d1, a0_2);
++            a1_2 = dot2_f32_h2(x2_01, d2, a1_2);
++            a1_2 = dot2_f32_h2(x2_23, d3, a1_2);
++
++            const __half2 x3_01 = *reinterpret_cast<const __half2*>(&sh_x[3 * K + kb]);
++            const __half2 x3_23 = *reinterpret_cast<const __half2*>(&sh_x[3 * K + kb + 8]);
++            a0_3 = dot2_f32_h2(x3_01, d0, a0_3);
++            a0_3 = dot2_f32_h2(x3_23, d1, a0_3);
++            a1_3 = dot2_f32_h2(x3_01, d2, a1_3);
++            a1_3 = dot2_f32_h2(x3_23, d3, a1_3);
++        }
++    }
++
++    a0_0 += __shfl_xor(a0_0, 1, 32); a0_0 += __shfl_xor(a0_0, 2, 32);
++    a1_0 += __shfl_xor(a1_0, 1, 32); a1_0 += __shfl_xor(a1_0, 2, 32);
++    if (cnt > 1) {
++        a0_1 += __shfl_xor(a0_1, 1, 32); a0_1 += __shfl_xor(a0_1, 2, 32);
++        a1_1 += __shfl_xor(a1_1, 1, 32); a1_1 += __shfl_xor(a1_1, 2, 32);
++    }
++    if (cnt > 2) {
++        a0_2 += __shfl_xor(a0_2, 1, 32); a0_2 += __shfl_xor(a0_2, 2, 32);
++        a1_2 += __shfl_xor(a1_2, 1, 32); a1_2 += __shfl_xor(a1_2, 2, 32);
++    }
++    if (cnt > 3) {
++        a0_3 += __shfl_xor(a0_3, 1, 32); a0_3 += __shfl_xor(a0_3, 2, 32);
++        a1_3 += __shfl_xor(a1_3, 1, 32); a1_3 += __shfl_xor(a1_3, 2, 32);
++    }
++
++    // Barrier before aliasing sh_out onto smem_h (all warps finished reading sh_x)
++    __syncthreads();
++    float* sh_out = reinterpret_cast<float*>(smem_h);
++    if ((lane & 3) == 0) {
++        sh_out[0 * 128 + warp * 16 + col0] = a0_0;
++        sh_out[0 * 128 + warp * 16 + col1] = a1_0;
++        if (cnt > 1) {
++            sh_out[1 * 128 + warp * 16 + col0] = a0_1;
++            sh_out[1 * 128 + warp * 16 + col1] = a1_1;
++        }
++        if (cnt > 2) {
++            sh_out[2 * 128 + warp * 16 + col0] = a0_2;
++            sh_out[2 * 128 + warp * 16 + col1] = a1_2;
++        }
++        if (cnt > 3) {
++            sh_out[3 * 128 + warp * 16 + col0] = a0_3;
++            sh_out[3 * 128 + warp * 16 + col1] = a1_3;
++        }
++    }
++    __syncthreads();
++
++    // Warps 0..cnt-1 perform the 128-pt output Hadamard + global write in parallel!
++    if (warp < cnt) {
++        const int base = lane * 4;
++        float v0 = sh_out[warp * 128 + base + 0];
++        float v1 = sh_out[warp * 128 + base + 1];
++        float v2 = sh_out[warp * 128 + base + 2];
++        float v3 = sh_out[warp * 128 + base + 3];
++        had128_wave32_f4(v0, v1, v2, v3, lane);
++        const int mt = mt_ids[warp];
++        float* dst = out_gate_up + ((size_t)mt * 2 + (size_t)proj) * (size_t)N + seg * 128 + base;
++        dst[0] = v0 * __half2float(e_svh[base + 0]);
++        dst[1] = v1 * __half2float(e_svh[base + 1]);
++        dst[2] = v2 * __half2float(e_svh[base + 2]);
++        dst[3] = v3 * __half2float(e_svh[base + 3]);
++    }
++}
++
++template <int K_BITS>
++__global__ __launch_bounds__(256)
++void exl3_moe_swiglu_down_grouped_kernel(
++    const float* __restrict__ gate_up,     // [M * topk, 2, K_down]
++    const int32_t* __restrict__ grp_expert,
++    const int32_t* __restrict__ grp_cnt,
++    const int32_t* __restrict__ grp_mts,
++    const float* __restrict__ topk_weights,
++    const uint16_t* __restrict__ down_trellis,
++    const __half* __restrict__ down_suh,
++    const __half* __restrict__ down_svh,
++    float* __restrict__ out_per_slot,      // [M * topk, N_down]
++    int K_down,
++    int N_down
++) {
++    const int g = blockIdx.z;
++    const int cnt = grp_cnt[g];
++    if (cnt == 0) return;
++
++    constexpr int TILE_U32 = 8 * K_BITS;
++    const int seg = blockIdx.x;  // 0 .. N_down/128 - 1
++
++    const int tid = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++
++    const int e = grp_expert[g];
++    int mt_ids[4];
++    #pragma unroll
++    for (int c = 0; c < 4; ++c) {
++        mt_ids[c] = (c < cnt) ? grp_mts[g * 4 + c] : 0;
++    }
++
++    const int k_tiles = K_down >> 4;
++    const int n_tiles = N_down >> 4;
++    const size_t expert_u32_stride = (size_t)k_tiles * (size_t)n_tiles * (size_t)TILE_U32;
++    const uint32_t* e_trellis = reinterpret_cast<const uint32_t*>(down_trellis) + (size_t)e * expert_u32_stride;
++    const __half* e_suh = down_suh + (size_t)e * K_down;
++    const __half* e_svh = down_svh + (size_t)e * N_down + seg * 128;
++
++    // 4 KB LDS for sh_a[4][K_down] (aliased by sh_out[4][128] floats in epilogue)
++    extern __shared__ __half smem_h[];
++    __half* sh_a = smem_h;
++
++    const int n_k_segs = K_down >> 7;
++    const int total_segs = cnt * n_k_segs;
++    for (int idx = warp; idx < total_segs; idx += 8) {
++        const int c = idx / n_k_segs;
++        const int ks = idx - c * n_k_segs;
++        const int base = ks * 128 + lane * 4;
++        const int mt = mt_ids[c];
++        const float* g_ptr = gate_up + ((size_t)mt * 2 + 0) * (size_t)K_down + base;
++        const float* u_ptr = gate_up + ((size_t)mt * 2 + 1) * (size_t)K_down + base;
++        float v0 = silu_f(g_ptr[0]) * u_ptr[0] * __half2float(e_suh[base + 0]);
++        float v1 = silu_f(g_ptr[1]) * u_ptr[1] * __half2float(e_suh[base + 1]);
++        float v2 = silu_f(g_ptr[2]) * u_ptr[2] * __half2float(e_suh[base + 2]);
++        float v3 = silu_f(g_ptr[3]) * u_ptr[3] * __half2float(e_suh[base + 3]);
++        had128_wave32_f4(v0, v1, v2, v3, lane);
++        *reinterpret_cast<__half2*>(&sh_a[c * K_down + base + 0]) = __floats2half2_rn(v0, v1);
++        *reinterpret_cast<__half2*>(&sh_a[c * K_down + base + 2]) = __floats2half2_rn(v2, v3);
++    }
++    __syncthreads();
++
++    const int n_tile = seg * 8 + warp;
++    const LaneDqMeta<K_BITS> dq_meta(lane);
++    const int r0_off = (lane & 3) << 1;
++    const int col0 = ((lane >> 3) << 1) + ((lane >> 2) & 1);
++    const int col1 = col0 + 8;
++
++    float a0_0 = 0.0f, a1_0 = 0.0f;
++    float a0_1 = 0.0f, a1_1 = 0.0f;
++    float a0_2 = 0.0f, a1_2 = 0.0f;
++    float a0_3 = 0.0f, a1_3 = 0.0f;
++
++    const size_t k_tile_u32_stride = (size_t)n_tiles * (size_t)TILE_U32;
++    const uint32_t* tile_ptr = e_trellis + (size_t)n_tile * (size_t)TILE_U32;
++
++    if (cnt == 1) {
++        for (int kt = 0; kt < k_tiles; ++kt) {
++            __half2 d0, d1, d2, d3;
++            dq_tile_mul1_coalesced<K_BITS>(tile_ptr, dq_meta, lane, d0, d1, d2, d3);
++            tile_ptr += k_tile_u32_stride;
++            const int kb = (kt << 4) + r0_off;
++            const __half2 x01 = *reinterpret_cast<const __half2*>(&sh_a[kb]);
++            const __half2 x23 = *reinterpret_cast<const __half2*>(&sh_a[kb + 8]);
++            a0_0 = dot2_f32_h2(x01, d0, a0_0);
++            a0_0 = dot2_f32_h2(x23, d1, a0_0);
++            a1_0 = dot2_f32_h2(x01, d2, a1_0);
++            a1_0 = dot2_f32_h2(x23, d3, a1_0);
++        }
++    } else if (cnt == 2) {
++        for (int kt = 0; kt < k_tiles; ++kt) {
++            __half2 d0, d1, d2, d3;
++            dq_tile_mul1_coalesced<K_BITS>(tile_ptr, dq_meta, lane, d0, d1, d2, d3);
++            tile_ptr += k_tile_u32_stride;
++            const int kb = (kt << 4) + r0_off;
++            const __half2 x0_01 = *reinterpret_cast<const __half2*>(&sh_a[kb]);
++            const __half2 x0_23 = *reinterpret_cast<const __half2*>(&sh_a[kb + 8]);
++            a0_0 = dot2_f32_h2(x0_01, d0, a0_0);
++            a0_0 = dot2_f32_h2(x0_23, d1, a0_0);
++            a1_0 = dot2_f32_h2(x0_01, d2, a1_0);
++            a1_0 = dot2_f32_h2(x0_23, d3, a1_0);
++
++            const __half2 x1_01 = *reinterpret_cast<const __half2*>(&sh_a[K_down + kb]);
++            const __half2 x1_23 = *reinterpret_cast<const __half2*>(&sh_a[K_down + kb + 8]);
++            a0_1 = dot2_f32_h2(x1_01, d0, a0_1);
++            a0_1 = dot2_f32_h2(x1_23, d1, a0_1);
++            a1_1 = dot2_f32_h2(x1_01, d2, a1_1);
++            a1_1 = dot2_f32_h2(x1_23, d3, a1_1);
++        }
++    } else if (cnt == 3) {
++        for (int kt = 0; kt < k_tiles; ++kt) {
++            __half2 d0, d1, d2, d3;
++            dq_tile_mul1_coalesced<K_BITS>(tile_ptr, dq_meta, lane, d0, d1, d2, d3);
++            tile_ptr += k_tile_u32_stride;
++            const int kb = (kt << 4) + r0_off;
++            const __half2 x0_01 = *reinterpret_cast<const __half2*>(&sh_a[kb]);
++            const __half2 x0_23 = *reinterpret_cast<const __half2*>(&sh_a[kb + 8]);
++            a0_0 = dot2_f32_h2(x0_01, d0, a0_0);
++            a0_0 = dot2_f32_h2(x0_23, d1, a0_0);
++            a1_0 = dot2_f32_h2(x0_01, d2, a1_0);
++            a1_0 = dot2_f32_h2(x0_23, d3, a1_0);
++
++            const __half2 x1_01 = *reinterpret_cast<const __half2*>(&sh_a[K_down + kb]);
++            const __half2 x1_23 = *reinterpret_cast<const __half2*>(&sh_a[K_down + kb + 8]);
++            a0_1 = dot2_f32_h2(x1_01, d0, a0_1);
++            a0_1 = dot2_f32_h2(x1_23, d1, a0_1);
++            a1_1 = dot2_f32_h2(x1_01, d2, a1_1);
++            a1_1 = dot2_f32_h2(x1_23, d3, a1_1);
++
++            const __half2 x2_01 = *reinterpret_cast<const __half2*>(&sh_a[2 * K_down + kb]);
++            const __half2 x2_23 = *reinterpret_cast<const __half2*>(&sh_a[2 * K_down + kb + 8]);
++            a0_2 = dot2_f32_h2(x2_01, d0, a0_2);
++            a0_2 = dot2_f32_h2(x2_23, d1, a0_2);
++            a1_2 = dot2_f32_h2(x2_01, d2, a1_2);
++            a1_2 = dot2_f32_h2(x2_23, d3, a1_2);
++        }
++    } else {
++        for (int kt = 0; kt < k_tiles; ++kt) {
++            __half2 d0, d1, d2, d3;
++            dq_tile_mul1_coalesced<K_BITS>(tile_ptr, dq_meta, lane, d0, d1, d2, d3);
++            tile_ptr += k_tile_u32_stride;
++            const int kb = (kt << 4) + r0_off;
++            const __half2 x0_01 = *reinterpret_cast<const __half2*>(&sh_a[kb]);
++            const __half2 x0_23 = *reinterpret_cast<const __half2*>(&sh_a[kb + 8]);
++            a0_0 = dot2_f32_h2(x0_01, d0, a0_0);
++            a0_0 = dot2_f32_h2(x0_23, d1, a0_0);
++            a1_0 = dot2_f32_h2(x0_01, d2, a1_0);
++            a1_0 = dot2_f32_h2(x0_23, d3, a1_0);
++
++            const __half2 x1_01 = *reinterpret_cast<const __half2*>(&sh_a[K_down + kb]);
++            const __half2 x1_23 = *reinterpret_cast<const __half2*>(&sh_a[K_down + kb + 8]);
++            a0_1 = dot2_f32_h2(x1_01, d0, a0_1);
++            a0_1 = dot2_f32_h2(x1_23, d1, a0_1);
++            a1_1 = dot2_f32_h2(x1_01, d2, a1_1);
++            a1_1 = dot2_f32_h2(x1_23, d3, a1_1);
++
++            const __half2 x2_01 = *reinterpret_cast<const __half2*>(&sh_a[2 * K_down + kb]);
++            const __half2 x2_23 = *reinterpret_cast<const __half2*>(&sh_a[2 * K_down + kb + 8]);
++            a0_2 = dot2_f32_h2(x2_01, d0, a0_2);
++            a0_2 = dot2_f32_h2(x2_23, d1, a0_2);
++            a1_2 = dot2_f32_h2(x2_01, d2, a1_2);
++            a1_2 = dot2_f32_h2(x2_23, d3, a1_2);
++
++            const __half2 x3_01 = *reinterpret_cast<const __half2*>(&sh_a[3 * K_down + kb]);
++            const __half2 x3_23 = *reinterpret_cast<const __half2*>(&sh_a[3 * K_down + kb + 8]);
++            a0_3 = dot2_f32_h2(x3_01, d0, a0_3);
++            a0_3 = dot2_f32_h2(x3_23, d1, a0_3);
++            a1_3 = dot2_f32_h2(x3_01, d2, a1_3);
++            a1_3 = dot2_f32_h2(x3_23, d3, a1_3);
++        }
++    }
++
++    a0_0 += __shfl_xor(a0_0, 1, 32); a0_0 += __shfl_xor(a0_0, 2, 32);
++    a1_0 += __shfl_xor(a1_0, 1, 32); a1_0 += __shfl_xor(a1_0, 2, 32);
++    if (cnt > 1) {
++        a0_1 += __shfl_xor(a0_1, 1, 32); a0_1 += __shfl_xor(a0_1, 2, 32);
++        a1_1 += __shfl_xor(a1_1, 1, 32); a1_1 += __shfl_xor(a1_1, 2, 32);
++    }
++    if (cnt > 2) {
++        a0_2 += __shfl_xor(a0_2, 1, 32); a0_2 += __shfl_xor(a0_2, 2, 32);
++        a1_2 += __shfl_xor(a1_2, 1, 32); a1_2 += __shfl_xor(a1_2, 2, 32);
++    }
++    if (cnt > 3) {
++        a0_3 += __shfl_xor(a0_3, 1, 32); a0_3 += __shfl_xor(a0_3, 2, 32);
++        a1_3 += __shfl_xor(a1_3, 1, 32); a1_3 += __shfl_xor(a1_3, 2, 32);
++    }
++
++    __syncthreads();
++    float* sh_out = reinterpret_cast<float*>(smem_h);
++    if ((lane & 3) == 0) {
++        sh_out[0 * 128 + warp * 16 + col0] = a0_0;
++        sh_out[0 * 128 + warp * 16 + col1] = a1_0;
++        if (cnt > 1) {
++            sh_out[1 * 128 + warp * 16 + col0] = a0_1;
++            sh_out[1 * 128 + warp * 16 + col1] = a1_1;
++        }
++        if (cnt > 2) {
++            sh_out[2 * 128 + warp * 16 + col0] = a0_2;
++            sh_out[2 * 128 + warp * 16 + col1] = a1_2;
++        }
++        if (cnt > 3) {
++            sh_out[3 * 128 + warp * 16 + col0] = a0_3;
++            sh_out[3 * 128 + warp * 16 + col1] = a1_3;
++        }
++    }
++    __syncthreads();
++
++    if (warp < cnt) {
++        const int base = lane * 4;
++        float v0 = sh_out[warp * 128 + base + 0];
++        float v1 = sh_out[warp * 128 + base + 1];
++        float v2 = sh_out[warp * 128 + base + 2];
++        float v3 = sh_out[warp * 128 + base + 3];
++        had128_wave32_f4(v0, v1, v2, v3, lane);
++        const int mt = mt_ids[warp];
++        const float rw = topk_weights[mt];
++        float* dst = out_per_slot + (size_t)mt * (size_t)N_down + seg * 128 + base;
++        dst[0] = v0 * __half2float(e_svh[base + 0]) * rw;
++        dst[1] = v1 * __half2float(e_svh[base + 1]) * rw;
++        dst[2] = v2 * __half2float(e_svh[base + 2]) * rw;
++        dst[3] = v3 * __half2float(e_svh[base + 3]) * rw;
++    }
++}
++
++// Deterministic fixed-order reduction across topk slots -> bf16 [M, N]
++__global__ __launch_bounds__(256)
++void moe_reduce_topk_bf16_kernel(
++    const float* __restrict__ in_slots,
++    __hip_bfloat16* __restrict__ out_bf16,
++    int M,
++    int topk,
++    int N
++) {
++    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
++    const int total = M * N;
++    if (idx >= total) return;
++    const int m = idx / N;
++    const int n = idx - m * N;
++    float acc = 0.0f;
++    const float* base = in_slots + (size_t)m * (size_t)topk * (size_t)N + n;
++    for (int s = 0; s < topk; ++s) {
++        acc += base[(size_t)s * (size_t)N];
++    }
++    out_bf16[idx] = __float2bfloat16(acc);
++}
++
++// ---------------------------------------------------------------------------
++// Kernel 3: Batched fused reconstruct + both-side Hadamard -> BF16
++//   TRANSPOSED = false: emits [B, K, N] row-major
++//   TRANSPOSED = true:  emits [B, N_total, K] row-major at n_offset
++//                       so .transpose(1,2) is col-major [B, K, N_total]
++//                       for 2.3x faster hipBLASLt torch._grouped_mm!
++// ---------------------------------------------------------------------------
++template <int K_BITS, bool TRANSPOSED>
++__global__ __launch_bounds__(256)
++void exl3_reconstruct_had_batch_bf16_kernel(
++    const uint16_t* __restrict__ trellis,
++    const __half* __restrict__ suh,
++    const __half* __restrict__ svh,
++    const int64_t* __restrict__ expert_ids,
++    __hip_bfloat16* __restrict__ out_w,
++    int K,
++    int N,
++    size_t out_expert_stride,
++    size_t out_n_offset
++) {
++    constexpr int TILE_U32 = 8 * K_BITS;
++    const int nb = blockIdx.x;
++    const int kb = blockIdx.y;
++    const int b  = blockIdx.z;
++
++    const int tid = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++
++    const int64_t e = expert_ids[b];
++    const int k_tiles = K >> 4;
++    const int n_tiles = N >> 4;
++    const size_t expert_u32_stride = (size_t)k_tiles * (size_t)n_tiles * (size_t)TILE_U32;
++    const uint32_t* e_trellis = reinterpret_cast<const uint32_t*>(trellis) + (size_t)e * expert_u32_stride;
++    const __half* e_suh = suh + (size_t)e * K + kb * 128;
++    const __half* e_svh = svh + (size_t)e * N + nb * 128;
++
++    // 32 KB LDS (exact half of RDNA4 64 KB LDS -> 2 WG/CU occupancy!)
++    // XOR swizzle on 4-element (8-byte) aligned groups eliminates bank conflicts
++    // on both row and column passes while preserving 64-bit vector access.
++    __shared__ __half stile[128][128];
++    auto swz = [] __device__ (int r, int c) -> int {
++        return c ^ (((r >> 2) & 15) << 3);
++    };
++
++    const LaneDqMeta<K_BITS> dq_meta(lane);
++    const int r0_off = (lane & 3) << 1;
++    const int col0 = ((lane >> 3) << 1) + ((lane >> 2) & 1);
++    const int col1 = col0 + 8;
++
++    for (int jt = 0; jt < 8; ++jt) {
++        const int kt = kb * 8 + jt;
++        const int nt = nb * 8 + warp;
++        const uint32_t* tile_ptr = e_trellis + ((size_t)kt * (size_t)n_tiles + (size_t)nt) * (size_t)TILE_U32;
++        __half2 d0, d1, d2, d3;
++        dq_tile_mul1<K_BITS>(tile_ptr, dq_meta, d0, d1, d2, d3);
++
++        const int r_base = jt * 16 + r0_off;
++        const int c_base = warp * 16;
++        const int c0 = c_base + col0;
++        const int c1 = c_base + col1;
++        stile[r_base + 0][swz(r_base + 0, c0)] = __low2half(d0);
++        stile[r_base + 1][swz(r_base + 1, c0)] = __high2half(d0);
++        stile[r_base + 8][swz(r_base + 8, c0)] = __low2half(d1);
++        stile[r_base + 9][swz(r_base + 9, c0)] = __high2half(d1);
++        stile[r_base + 0][swz(r_base + 0, c1)] = __low2half(d2);
++        stile[r_base + 1][swz(r_base + 1, c1)] = __high2half(d2);
++        stile[r_base + 8][swz(r_base + 8, c1)] = __low2half(d3);
++        stile[r_base + 9][swz(r_base + 9, c1)] = __high2half(d3);
++    }
++    __syncthreads();
++
++    const float su0 = __half2float(e_suh[lane * 4 + 0]);
++    const float su1 = __half2float(e_suh[lane * 4 + 1]);
++    const float su2 = __half2float(e_suh[lane * 4 + 2]);
++    const float su3 = __half2float(e_suh[lane * 4 + 3]);
++
++    const int r_lane = lane * 4;
++    for (int c_off = 0; c_off < 16; ++c_off) {
++        const int col = warp * 16 + c_off;
++        const int cs = swz(r_lane, col);
++        float v0 = __half2float(stile[r_lane + 0][cs]);
++        float v1 = __half2float(stile[r_lane + 1][cs]);
++        float v2 = __half2float(stile[r_lane + 2][cs]);
++        float v3 = __half2float(stile[r_lane + 3][cs]);
++        had128_wave32_f4(v0, v1, v2, v3, lane);
++        stile[r_lane + 0][cs] = __float2half(v0 * su0);
++        stile[r_lane + 1][cs] = __float2half(v1 * su1);
++        stile[r_lane + 2][cs] = __float2half(v2 * su2);
++        stile[r_lane + 3][cs] = __float2half(v3 * su3);
++    }
++    __syncthreads();
++
++    const float sv0 = __half2float(e_svh[lane * 4 + 0]);
++    const float sv1 = __half2float(e_svh[lane * 4 + 1]);
++    const float sv2 = __half2float(e_svh[lane * 4 + 2]);
++    const float sv3 = __half2float(e_svh[lane * 4 + 3]);
++
++    __hip_bfloat16* dst_expert = out_w + (size_t)b * out_expert_stride;
++
++    if constexpr (!TRANSPOSED) {
++        for (int r_off = 0; r_off < 16; ++r_off) {
++            const int row = warp * 16 + r_off;
++            const int cs = swz(row, lane * 4);
++            const uint2 packed = *reinterpret_cast<const uint2*>(&stile[row][cs]);
++            const __half2 h01 = *reinterpret_cast<const __half2*>(&packed.x);
++            const __half2 h23 = *reinterpret_cast<const __half2*>(&packed.y);
++            float v0 = __low2float(h01), v1 = __high2float(h01);
++            float v2 = __low2float(h23), v3 = __high2float(h23);
++            had128_wave32_f4(v0, v1, v2, v3, lane);
++            __hip_bfloat16 out4[4] = {
++                __float2bfloat16(v0 * sv0), __float2bfloat16(v1 * sv1),
++                __float2bfloat16(v2 * sv2), __float2bfloat16(v3 * sv3)
++            };
++            __hip_bfloat16* dst_row = dst_expert + (size_t)(kb * 128 + row) * (size_t)N + nb * 128 + lane * 4;
++            *reinterpret_cast<uint2*>(dst_row) = *reinterpret_cast<const uint2*>(out4);
++        }
++    } else {
++        __hip_bfloat16 (*stile_bf16)[128] = reinterpret_cast<__hip_bfloat16 (*)[128]>(stile);
++        for (int r_off = 0; r_off < 16; ++r_off) {
++            const int row = warp * 16 + r_off;
++            const int cs = swz(row, lane * 4);
++            const uint2 packed = *reinterpret_cast<const uint2*>(&stile[row][cs]);
++            const __half2 h01 = *reinterpret_cast<const __half2*>(&packed.x);
++            const __half2 h23 = *reinterpret_cast<const __half2*>(&packed.y);
++            float v0 = __low2float(h01), v1 = __high2float(h01);
++            float v2 = __low2float(h23), v3 = __high2float(h23);
++            had128_wave32_f4(v0, v1, v2, v3, lane);
++            __hip_bfloat16 out4[4] = {
++                __float2bfloat16(v0 * sv0), __float2bfloat16(v1 * sv1),
++                __float2bfloat16(v2 * sv2), __float2bfloat16(v3 * sv3)
++            };
++            *reinterpret_cast<uint2*>(&stile_bf16[row][cs]) = *reinterpret_cast<const uint2*>(out4);
++        }
++        __syncthreads();
++
++        // Coalesced 64-bit global writes along K
++        for (int c_off = 0; c_off < 16; ++c_off) {
++            const int col = warp * 16 + c_off;
++            const int cs = swz(r_lane, col);
++            __hip_bfloat16 out4[4] = {
++                stile_bf16[r_lane + 0][cs],
++                stile_bf16[r_lane + 1][cs],
++                stile_bf16[r_lane + 2][cs],
++                stile_bf16[r_lane + 3][cs]
++            };
++            __hip_bfloat16* dst_row = dst_expert + (out_n_offset + (size_t)(nb * 128 + col)) * (size_t)K + kb * 128 + r_lane;
++            *reinterpret_cast<uint2*>(dst_row) = *reinterpret_cast<const uint2*>(out4);
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Host dispatch wrappers (PyTorch / HIP-graph safe)
++// ---------------------------------------------------------------------------
++
++template <int SPLIT_K>
++static void launch_decode_splitk(
++    hipStream_t stream,
++    int M, int K, int N, int topk,
++    int k_bits_gu, int k_bits_dn,
++    const __hip_bfloat16* x_ptr,
++    const int64_t* topk_ids_ptr,
++    const float* topk_weights_ptr,
++    const uint16_t* gate_trellis_ptr, const __half* gate_suh_ptr, const __half* gate_svh_ptr,
++    const uint16_t* up_trellis_ptr,   const __half* up_suh_ptr,   const __half* up_svh_ptr,
++    const uint16_t* down_trellis_ptr, const __half* down_suh_ptr, const __half* down_svh_ptr,
++    float* gate_up_buf_ptr,
++    float* slot_out_buf_ptr
++) {
++    dim3 block(256);
++    dim3 grid_gu(N / 128, 2 * SPLIT_K, M * topk);
++    size_t smem_gu = static_cast<size_t>(K / SPLIT_K) * sizeof(__half) + 128 * sizeof(float);
++    if (k_bits_gu == 5) {
++        hipLaunchKernelGGL(
++            (exl3_moe_gate_up_decode_kernel<5, SPLIT_K>), grid_gu, block, smem_gu, stream,
++            x_ptr, topk_ids_ptr,
++            gate_trellis_ptr, gate_suh_ptr, gate_svh_ptr,
++            up_trellis_ptr, up_suh_ptr, up_svh_ptr,
++            gate_up_buf_ptr, K, N, topk
++        );
++    } else {
++        hipLaunchKernelGGL(
++            (exl3_moe_gate_up_decode_kernel<6, SPLIT_K>), grid_gu, block, smem_gu, stream,
++            x_ptr, topk_ids_ptr,
++            gate_trellis_ptr, gate_suh_ptr, gate_svh_ptr,
++            up_trellis_ptr, up_suh_ptr, up_svh_ptr,
++            gate_up_buf_ptr, K, N, topk
++        );
++    }
++
++    dim3 grid_dn(K / 128, topk, M);
++    size_t smem_dn = static_cast<size_t>(N) * sizeof(__half) + 128 * sizeof(float);
++    if (k_bits_dn == 5) {
++        hipLaunchKernelGGL(
++            (exl3_moe_swiglu_down_decode_kernel<5, SPLIT_K>), grid_dn, block, smem_dn, stream,
++            gate_up_buf_ptr, topk_ids_ptr, topk_weights_ptr,
++            down_trellis_ptr, down_suh_ptr, down_svh_ptr,
++            slot_out_buf_ptr, N, K, topk
++        );
++    } else {
++        hipLaunchKernelGGL(
++            (exl3_moe_swiglu_down_decode_kernel<6, SPLIT_K>), grid_dn, block, smem_dn, stream,
++            gate_up_buf_ptr, topk_ids_ptr, topk_weights_ptr,
++            down_trellis_ptr, down_suh_ptr, down_svh_ptr,
++            slot_out_buf_ptr, N, K, topk
++        );
++    }
++}
++
++static void launch_decode_grouped(
++    hipStream_t stream,
++    int M, int K, int N, int topk, int E,
++    int k_bits_gu, int k_bits_dn,
++    const __hip_bfloat16* x_ptr,
++    const int64_t* topk_ids_ptr,
++    const float* topk_weights_ptr,
++    const uint16_t* gate_trellis_ptr, const __half* gate_suh_ptr, const __half* gate_svh_ptr,
++    const uint16_t* up_trellis_ptr,   const __half* up_suh_ptr,   const __half* up_svh_ptr,
++    const uint16_t* down_trellis_ptr, const __half* down_suh_ptr, const __half* down_svh_ptr,
++    float* gate_up_buf_ptr,
++    float* slot_out_buf_ptr,
++    int32_t* group_buf_ptr
++) {
++    const int S = M * topk;
++    int32_t* grp_expert = group_buf_ptr;
++    int32_t* grp_cnt    = group_buf_ptr + MAX_GROUP_SLOTS;
++    int32_t* grp_mts    = group_buf_ptr + 2 * MAX_GROUP_SLOTS;
++
++    dim3 block(256);
++    hipLaunchKernelGGL(
++        exl3_group_slots_kernel, dim3(1), block, 0, stream,
++        topk_ids_ptr, grp_expert, grp_cnt, grp_mts, S, E
++    );
++
++    dim3 grid_gu(N / 128, 2, S);
++    const size_t smem_gu = std::max(
++        static_cast<size_t>(4) * static_cast<size_t>(K) * sizeof(__half),
++        static_cast<size_t>(4) * 128 * sizeof(float)
++    );
++    if (k_bits_gu == 5) {
++        hipLaunchKernelGGL(
++            (exl3_moe_gate_up_grouped_kernel<5>), grid_gu, block, smem_gu, stream,
++            x_ptr, grp_expert, grp_cnt, grp_mts,
++            gate_trellis_ptr, gate_suh_ptr, gate_svh_ptr,
++            up_trellis_ptr, up_suh_ptr, up_svh_ptr,
++            gate_up_buf_ptr, K, N, topk
++        );
++    } else {
++        hipLaunchKernelGGL(
++            (exl3_moe_gate_up_grouped_kernel<6>), grid_gu, block, smem_gu, stream,
++            x_ptr, grp_expert, grp_cnt, grp_mts,
++            gate_trellis_ptr, gate_suh_ptr, gate_svh_ptr,
++            up_trellis_ptr, up_suh_ptr, up_svh_ptr,
++            gate_up_buf_ptr, K, N, topk
++        );
++    }
++
++    dim3 grid_dn(K / 128, 1, S);
++    const size_t smem_dn = std::max(
++        static_cast<size_t>(4) * static_cast<size_t>(N) * sizeof(__half),
++        static_cast<size_t>(4) * 128 * sizeof(float)
++    );
++    if (k_bits_dn == 5) {
++        hipLaunchKernelGGL(
++            (exl3_moe_swiglu_down_grouped_kernel<5>), grid_dn, block, smem_dn, stream,
++            gate_up_buf_ptr, grp_expert, grp_cnt, grp_mts, topk_weights_ptr,
++            down_trellis_ptr, down_suh_ptr, down_svh_ptr,
++            slot_out_buf_ptr, N, K
++        );
++    } else {
++        hipLaunchKernelGGL(
++            (exl3_moe_swiglu_down_grouped_kernel<6>), grid_dn, block, smem_dn, stream,
++            gate_up_buf_ptr, grp_expert, grp_cnt, grp_mts, topk_weights_ptr,
++            down_trellis_ptr, down_suh_ptr, down_svh_ptr,
++            slot_out_buf_ptr, N, K
++        );
++    }
++}
++
++void moe_forward_decode(
++    torch::Tensor x,              // [M, K] bf16
++    torch::Tensor topk_ids,       // [M, topk] int64
++    torch::Tensor topk_weights,   // [M, topk] float32
++    torch::Tensor gate_trellis,   // [E, K/16, N/16, 16*K_g] int16
++    torch::Tensor gate_suh,       // [E, K] fp16
++    torch::Tensor gate_svh,       // [E, N] fp16
++    torch::Tensor up_trellis,     // [E, K/16, N/16, 16*K_u] int16
++    torch::Tensor up_suh,         // [E, K] fp16
++    torch::Tensor up_svh,         // [E, N] fp16
++    torch::Tensor down_trellis,   // [E, N/16, K/16, 16*K_d] int16
++    torch::Tensor down_suh,       // [E, N] fp16
++    torch::Tensor down_svh,       // [E, K] fp16
++    torch::Tensor gate_up_buf,    // scratch float32 (size >= max(M*topk*2*N, topk*4*N))
++    torch::Tensor slot_out_buf,   // [M, topk, K] float32 scratch
++    torch::Tensor group_buf,      // [6 * MAX_GROUP_SLOTS] int32 scratch
++    torch::Tensor out             // [M, K] bf16
++) {
++    const c10::DeviceGuard device_guard(x.device());
++    hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
++
++    const int M = static_cast<int>(x.size(0));
++    const int K = static_cast<int>(x.size(1));
++    const int E = static_cast<int>(gate_trellis.size(0));
++    const int topk = static_cast<int>(topk_ids.size(1));
++    const int N = static_cast<int>(gate_svh.size(1));
++    const int k_bits_gu = static_cast<int>(gate_trellis.size(3)) / 16;
++    const int k_bits_dn = static_cast<int>(down_trellis.size(3)) / 16;
++
++    TORCH_CHECK(K % 128 == 0 && N % 128 == 0, "K and N must be multiples of 128");
++    TORCH_CHECK(k_bits_gu == 5 || k_bits_gu == 6, "gate/up K_bits must be 5 or 6");
++    TORCH_CHECK(k_bits_dn == 5 || k_bits_dn == 6, "down K_bits must be 5 or 6");
++    TORCH_CHECK(gate_trellis.size(3) == up_trellis.size(3), "gate and up K_bits must match");
++
++    if (M == 0) return;
++
++    auto* x_ptr = reinterpret_cast<const __hip_bfloat16*>(x.data_ptr());
++    auto* topk_ids_ptr = topk_ids.data_ptr<int64_t>();
++    auto* topk_weights_ptr = topk_weights.data_ptr<float>();
++    auto* g_tr = reinterpret_cast<const uint16_t*>(gate_trellis.data_ptr());
++    auto* g_su = reinterpret_cast<const __half*>(gate_suh.data_ptr());
++    auto* g_sv = reinterpret_cast<const __half*>(gate_svh.data_ptr());
++    auto* u_tr = reinterpret_cast<const uint16_t*>(up_trellis.data_ptr());
++    auto* u_su = reinterpret_cast<const __half*>(up_suh.data_ptr());
++    auto* u_sv = reinterpret_cast<const __half*>(up_svh.data_ptr());
++    auto* d_tr = reinterpret_cast<const uint16_t*>(down_trellis.data_ptr());
++    auto* d_su = reinterpret_cast<const __half*>(down_suh.data_ptr());
++    auto* d_sv = reinterpret_cast<const __half*>(down_svh.data_ptr());
++
++    const int S = M * topk;
++    if (M == 1 && (K % 256 == 0)) {
++        launch_decode_splitk<2>(
++            stream, M, K, N, topk, k_bits_gu, k_bits_dn,
++            x_ptr, topk_ids_ptr, topk_weights_ptr,
++            g_tr, g_su, g_sv, u_tr, u_su, u_sv, d_tr, d_su, d_sv,
++            gate_up_buf.data_ptr<float>(), slot_out_buf.data_ptr<float>()
++        );
++    } else if (M >= 3 && S <= MAX_GROUP_SLOTS && E <= 256 && K <= 2048 &&
++               group_buf.numel() >= 6 * MAX_GROUP_SLOTS) {
++        launch_decode_grouped(
++            stream, M, K, N, topk, E, k_bits_gu, k_bits_dn,
++            x_ptr, topk_ids_ptr, topk_weights_ptr,
++            g_tr, g_su, g_sv, u_tr, u_su, u_sv, d_tr, d_su, d_sv,
++            gate_up_buf.data_ptr<float>(), slot_out_buf.data_ptr<float>(),
++            group_buf.data_ptr<int32_t>()
++        );
++    } else {
++        launch_decode_splitk<1>(
++            stream, M, K, N, topk, k_bits_gu, k_bits_dn,
++            x_ptr, topk_ids_ptr, topk_weights_ptr,
++            g_tr, g_su, g_sv, u_tr, u_su, u_sv, d_tr, d_su, d_sv,
++            gate_up_buf.data_ptr<float>(), slot_out_buf.data_ptr<float>()
++        );
++    }
++
++    const int total = M * K;
++    const int rblocks = (total + 255) / 256;
++    hipLaunchKernelGGL(
++        moe_reduce_topk_bf16_kernel, dim3(rblocks), dim3(256), 0, stream,
++        slot_out_buf.data_ptr<float>(),
++        reinterpret_cast<__hip_bfloat16*>(out.data_ptr()),
++        M, topk, K
++    );
++}
++
++void reconstruct_experts_bf16(
++    torch::Tensor trellis,
++    torch::Tensor suh,
++    torch::Tensor svh,
++    torch::Tensor expert_ids,
++    torch::Tensor out_w
++) {
++    const c10::DeviceGuard device_guard(trellis.device());
++    hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
++
++    const int B = static_cast<int>(expert_ids.size(0));
++    if (B == 0) return;
++    const int K = static_cast<int>(suh.size(1));
++    const int N = static_cast<int>(svh.size(1));
++    const int k_bits = static_cast<int>(trellis.size(3)) / 16;
++
++    dim3 grid(N / 128, K / 128, B);
++    dim3 block(256);
++    const size_t stride = static_cast<size_t>(K) * static_cast<size_t>(N);
++    if (k_bits == 5) {
++        hipLaunchKernelGGL(
++            (exl3_reconstruct_had_batch_bf16_kernel<5, false>), grid, block, 0, stream,
++            reinterpret_cast<const uint16_t*>(trellis.data_ptr()),
++            reinterpret_cast<const __half*>(suh.data_ptr()),
++            reinterpret_cast<const __half*>(svh.data_ptr()),
++            expert_ids.data_ptr<int64_t>(),
++            reinterpret_cast<__hip_bfloat16*>(out_w.data_ptr()),
++            K, N, stride, 0
++        );
++    } else {
++        hipLaunchKernelGGL(
++            (exl3_reconstruct_had_batch_bf16_kernel<6, false>), grid, block, 0, stream,
++            reinterpret_cast<const uint16_t*>(trellis.data_ptr()),
++            reinterpret_cast<const __half*>(suh.data_ptr()),
++            reinterpret_cast<const __half*>(svh.data_ptr()),
++            expert_ids.data_ptr<int64_t>(),
++            reinterpret_cast<__hip_bfloat16*>(out_w.data_ptr()),
++            K, N, stride, 0
++        );
++    }
++}
++
++void reconstruct_experts_nk_bf16(
++    torch::Tensor trellis,
++    torch::Tensor suh,
++    torch::Tensor svh,
++    torch::Tensor expert_ids,
++    torch::Tensor out_w_nk,
++    int64_t n_offset
++) {
++    const c10::DeviceGuard device_guard(trellis.device());
++    hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
++
++    const int B = static_cast<int>(expert_ids.size(0));
++    if (B == 0) return;
++    const int K = static_cast<int>(suh.size(1));
++    const int N = static_cast<int>(svh.size(1));
++    const int k_bits = static_cast<int>(trellis.size(3)) / 16;
++    const size_t stride = static_cast<size_t>(out_w_nk.size(1)) * static_cast<size_t>(K);
++
++    dim3 grid(N / 128, K / 128, B);
++    dim3 block(256);
++    if (k_bits == 5) {
++        hipLaunchKernelGGL(
++            (exl3_reconstruct_had_batch_bf16_kernel<5, true>), grid, block, 0, stream,
++            reinterpret_cast<const uint16_t*>(trellis.data_ptr()),
++            reinterpret_cast<const __half*>(suh.data_ptr()),
++            reinterpret_cast<const __half*>(svh.data_ptr()),
++            expert_ids.data_ptr<int64_t>(),
++            reinterpret_cast<__hip_bfloat16*>(out_w_nk.data_ptr()),
++            K, N, stride, static_cast<size_t>(n_offset)
++        );
++    } else {
++        hipLaunchKernelGGL(
++            (exl3_reconstruct_had_batch_bf16_kernel<6, true>), grid, block, 0, stream,
++            reinterpret_cast<const uint16_t*>(trellis.data_ptr()),
++            reinterpret_cast<const __half*>(suh.data_ptr()),
++            reinterpret_cast<const __half*>(svh.data_ptr()),
++            expert_ids.data_ptr<int64_t>(),
++            reinterpret_cast<__hip_bfloat16*>(out_w_nk.data_ptr()),
++            K, N, stride, static_cast<size_t>(n_offset)
++        );
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Parallel-NVMe-prefetched C++ mmap gather for disk-offloaded PLE embeddings
++//   Issues posix_fadvise(POSIX_FADV_WILLNEED) for every needed 4 KB page first
++//   so cold NVMe misses execute concurrently at full queue depth, then copies
++//   directly from read-only file-backed mmap pointers into pinned host staging.
++// ---------------------------------------------------------------------------
++void ple_mmap_gather_cpu(
++    torch::Tensor ids,           // [N] int64 CPU
++    torch::Tensor shard_ptrs,    // [num_shards] int64 CPU (uint64 base pointers)
++    torch::Tensor shard_fds,     // [num_shards] int64 CPU (open file descriptors)
++    torch::Tensor shard_bases,   // [num_shards] int64 CPU (file byte offsets)
++    int64_t shard_size,
++    int64_t row_bytes,
++    torch::Tensor out_u8         // [N, row_bytes] uint8 CPU (pinned)
++) {
++    const int64_t num_rows = ids.numel();
++    if (num_rows == 0) return;
++    const int64_t* id_ptr = ids.data_ptr<int64_t>();
++    const int64_t* base_ptrs = shard_ptrs.data_ptr<int64_t>();
++    const int64_t* fds = shard_fds.data_ptr<int64_t>();
++    const int64_t* f_bases = shard_bases.data_ptr<int64_t>();
++    const int64_t num_shards = shard_ptrs.numel();
++    uint8_t* dst = out_u8.data_ptr<uint8_t>();
++
++    // Pass 1: queue all cold NVMe 4 KB page reads asynchronously in parallel!
++    // For already-cached pages, posix_fadvise is an instant page-cache check (~0.3 us).
++    constexpr int64_t PAGE_MASK = ~int64_t(4095);
++    for (int64_t i = 0; i < num_rows; ++i) {
++        const int64_t row_id = id_ptr[i];
++        const int64_t s = row_id / shard_size;
++        const int64_t l = row_id - s * shard_size;
++        const int64_t f_off = f_bases[s] + l * row_bytes;
++        const int64_t pg_off = f_off & PAGE_MASK;
++        const int64_t pg_len = ((f_off + row_bytes - pg_off + 4095) & PAGE_MASK);
++        ::posix_fadvise(static_cast<int>(fds[s]), pg_off, pg_len, POSIX_FADV_WILLNEED);
++    }
++
++    // Pass 2: zero-syscall memcpy from read-only file-backed mmap directly into pinned staging
++    if (row_bytes == 16) {
++        for (int64_t i = 0; i < num_rows; ++i) {
++            const int64_t row_id = id_ptr[i];
++            const int64_t s = row_id / shard_size;
++            const int64_t l = row_id - s * shard_size;
++            const uint8_t* src = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(base_ptrs[s])) + l * 16;
++            std::memcpy(dst + i * 16, src, 16);
++        }
++    } else if (row_bytes == 32) {
++        for (int64_t i = 0; i < num_rows; ++i) {
++            const int64_t row_id = id_ptr[i];
++            const int64_t s = row_id / shard_size;
++            const int64_t l = row_id - s * shard_size;
++            const uint8_t* src = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(base_ptrs[s])) + l * 32;
++            std::memcpy(dst + i * 32, src, 32);
++        }
++    } else {
++        for (int64_t i = 0; i < num_rows; ++i) {
++            const int64_t row_id = id_ptr[i];
++            const int64_t s = row_id / shard_size;
++            const int64_t l = row_id - s * shard_size;
++            TORCH_CHECK(s >= 0 && s < num_shards, "PLE shard index out of bounds");
++            const uint8_t* src = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(base_ptrs[s])) + l * row_bytes;
++            std::memcpy(dst + i * row_bytes, src, static_cast<size_t>(row_bytes));
++        }
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Kernel 4: Fused RDNA4 Router GEMM + FP32 Softmax + TopK + Renorm (M <= 16)
++//   Uses native gfx1201 v_dot2_f32_bf16 + 8 warps/WG (1 row/warp, LDS sh_x,
++//   prefetched uint4 weights) + deterministic FP32 TopK.
++// ---------------------------------------------------------------------------
++__device__ __forceinline__ float dot8_bf16_u4(uint4 a, uint4 b, float acc) {
++#if defined(__gfx1200__) || defined(__gfx1201__)
++    asm("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.x), "v"(b.x));
++    asm("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.y), "v"(b.y));
++    asm("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.z), "v"(b.z));
++    asm("v_dot2_f32_bf16 %0, %1, %2, %0" : "+v"(acc) : "v"(a.w), "v"(b.w));
++    return acc;
++#else
++    const __hip_bfloat16* pa = reinterpret_cast<const __hip_bfloat16*>(&a);
++    const __hip_bfloat16* pb = reinterpret_cast<const __hip_bfloat16*>(&b);
++    #pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        acc = fmaf(__bfloat162float(pa[i]), __bfloat162float(pb[i]), acc);
++    }
++    return acc;
++#endif
++}
++
++__device__ __forceinline__ float warp_reduce_sum_f32(float v) {
++    v += __shfl_xor(v, 16, 32);
++    v += __shfl_xor(v, 8, 32);
++    v += __shfl_xor(v, 4, 32);
++    v += __shfl_xor(v, 2, 32);
++    v += __shfl_xor(v, 1, 32);
++    return v;
++}
++
++template <int M_CAP>
++__global__ __launch_bounds__(256)
++void qwen4_router_gemm_kernel(
++    const __hip_bfloat16* __restrict__ x,       // [M, K]
++    const __hip_bfloat16* __restrict__ gate_w,  // [E, K]
++    float* __restrict__ logits_buf,             // [M, E]
++    int M,
++    int K,
++    int E
++) {
++    const int tid = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int e = blockIdx.x * 8 + warp;
++
++    __shared__ __hip_bfloat16 sh_x[M_CAP][256];
++
++    float acc[M_CAP];
++    #pragma unroll
++    for (int m = 0; m < M_CAP; ++m) acc[m] = 0.0f;
++
++    const __hip_bfloat16* w_row = gate_w + (size_t)e * (size_t)K;
++    const int k_off = lane * 8;
++    const int total_u4 = M * 32;
++
++    for (int k_base = 0; k_base < K; k_base += 256) {
++        for (int idx = tid; idx < total_u4; idx += 256) {
++            const int rm = idx >> 5;
++            const int rc = (idx & 31) << 3;
++            *reinterpret_cast<uint4*>(&sh_x[rm][rc]) =
++                *reinterpret_cast<const uint4*>(x + (size_t)rm * (size_t)K + k_base + rc);
++        }
++        const uint4 w_u4 = *reinterpret_cast<const uint4*>(w_row + k_base + k_off);
++        __syncthreads();
++
++        #pragma unroll
++        for (int m = 0; m < M_CAP; ++m) {
++            if (m < M) {
++                const uint4 x_u4 = *reinterpret_cast<const uint4*>(&sh_x[m][k_off]);
++                acc[m] = dot8_bf16_u4(w_u4, x_u4, acc[m]);
++            }
++        }
++        __syncthreads();
++    }
++
++    #pragma unroll
++    for (int m = 0; m < M_CAP; ++m) {
++        if (m < M) {
++            const float s = warp_reduce_sum_f32(acc[m]);
++            if (lane == 0) logits_buf[(size_t)m * (size_t)E + e] = s;
++        }
++    }
++}
++
++__global__ __launch_bounds__(256)
++void qwen4_softmax_topk_kernel(
++    const float* __restrict__ logits_buf,  // [M, E]
++    float* __restrict__ topk_weights,      // [M, topk]
++    int64_t* __restrict__ topk_ids,        // [M, topk]
++    int E,
++    int topk,
++    bool renormalize
++) {
++    const int m = blockIdx.x;
++    const int tid = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++
++    __shared__ float sh_p[256];
++    __shared__ float sh_red[8];
++    __shared__ float sh_bv[8];
++    __shared__ int sh_bi[8];
++    __shared__ float sh_top_v[16];
++    __shared__ int sh_top_i[16];
++
++    const float v = (tid < E) ? logits_buf[(size_t)m * (size_t)E + tid] : -1e30f;
++
++    // 1. Exact block max
++    float mx = v;
++    #pragma unroll
++    for (int d = 16; d > 0; d >>= 1) mx = fmaxf(mx, __shfl_xor(mx, d, 32));
++    if (lane == 0) sh_red[warp] = mx;
++    __syncthreads();
++    if (warp == 0) {
++        float wmx = (lane < 8) ? sh_red[lane] : -1e30f;
++        #pragma unroll
++        for (int d = 4; d > 0; d >>= 1) wmx = fmaxf(wmx, __shfl_xor(wmx, d, 32));
++        if (lane == 0) sh_red[0] = wmx;
++    }
++    __syncthreads();
++    const float max_v = sh_red[0];
++
++    // 2. Exact FP32 exp + block sum
++    const float ex = (tid < E) ? expf(v - max_v) : 0.0f;
++    float sm = warp_reduce_sum_f32(ex);
++    if (lane == 0) sh_red[warp] = sm;
++    __syncthreads();
++    if (warp == 0) {
++        float wsm = (lane < 8) ? sh_red[lane] : 0.0f;
++        #pragma unroll
++        for (int d = 4; d > 0; d >>= 1) wsm += __shfl_xor(wsm, d, 32);
++        if (lane == 0) sh_red[0] = 1.0f / wsm;
++    }
++    __syncthreads();
++    sh_p[tid] = ex * sh_red[0];
++    __syncthreads();
++
++    // 3. Deterministic sorted TopK (ties broken by smaller index, matching torch.topk)
++    for (int s = 0; s < topk; ++s) {
++        float bv = (tid < E) ? sh_p[tid] : -2.0f;
++        int bi = tid;
++        #pragma unroll
++        for (int d = 16; d > 0; d >>= 1) {
++            const float ov = __shfl_xor(bv, d, 32);
++            const int oi = __shfl_xor(bi, d, 32);
++            if (ov > bv || (ov == bv && oi < bi)) {
++                bv = ov;
++                bi = oi;
++            }
++        }
++        if (lane == 0) {
++            sh_bv[warp] = bv;
++            sh_bi[warp] = bi;
++        }
++        __syncthreads();
++        if (warp == 0) {
++            float fv = (lane < 8) ? sh_bv[lane] : -2.0f;
++            int fi = (lane < 8) ? sh_bi[lane] : 999999;
++            #pragma unroll
++            for (int d = 4; d > 0; d >>= 1) {
++                const float ov = __shfl_xor(fv, d, 32);
++                const int oi = __shfl_xor(fi, d, 32);
++                if (ov > fv || (ov == fv && oi < fi)) {
++                    fv = ov;
++                    fi = oi;
++                }
++            }
++            if (lane == 0) {
++                sh_top_v[s] = fv;
++                sh_top_i[s] = fi;
++                sh_p[fi] = -2.0f;
++            }
++        }
++        __syncthreads();
++    }
++
++    if (tid < topk) {
++        float w = sh_top_v[tid];
++        if (renormalize) {
++            float ssum = 0.0f;
++            for (int s = 0; s < topk; ++s) ssum += sh_top_v[s];
++            w /= ssum;
++        }
++        topk_weights[(size_t)m * (size_t)topk + tid] = w;
++        topk_ids[(size_t)m * (size_t)topk + tid] = static_cast<int64_t>(sh_top_i[tid]);
++    }
++}
++
++void router_softmax_topk(
++    torch::Tensor x,              // [M, K] bf16
++    torch::Tensor gate_w,         // [E, K] bf16
++    torch::Tensor logits_buf,     // [>= M*E] float32 scratch
++    torch::Tensor topk_weights,   // [M, topk] float32 out
++    torch::Tensor topk_ids,       // [M, topk] int64 out
++    bool renormalize
++) {
++    const c10::DeviceGuard device_guard(x.device());
++    hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
++    const int M = static_cast<int>(x.size(0));
++    const int K = static_cast<int>(x.size(1));
++    const int E = static_cast<int>(gate_w.size(0));
++    const int topk = static_cast<int>(topk_ids.size(1));
++    TORCH_CHECK(M <= 16 && E <= 256 && (E % 8 == 0) && (K % 256 == 0) && topk <= 16,
++                "router_softmax_topk requires M<=16, E<=256 (mult of 8), K%256==0");
++    if (M == 0) return;
++
++    auto* x_ptr = reinterpret_cast<const __hip_bfloat16*>(x.data_ptr());
++    auto* w_ptr = reinterpret_cast<const __hip_bfloat16*>(gate_w.data_ptr());
++    auto* l_ptr = logits_buf.data_ptr<float>();
++
++    dim3 grid_g(E / 8);
++    dim3 block_g(256);
++    if (M == 1) {
++        hipLaunchKernelGGL((qwen4_router_gemm_kernel<1>), grid_g, block_g, 0, stream, x_ptr, w_ptr, l_ptr, M, K, E);
++    } else if (M <= 4) {
++        hipLaunchKernelGGL((qwen4_router_gemm_kernel<4>), grid_g, block_g, 0, stream, x_ptr, w_ptr, l_ptr, M, K, E);
++    } else if (M <= 8) {
++        hipLaunchKernelGGL((qwen4_router_gemm_kernel<8>), grid_g, block_g, 0, stream, x_ptr, w_ptr, l_ptr, M, K, E);
++    } else {
++        hipLaunchKernelGGL((qwen4_router_gemm_kernel<16>), grid_g, block_g, 0, stream, x_ptr, w_ptr, l_ptr, M, K, E);
++    }
++
++    hipLaunchKernelGGL(
++        qwen4_softmax_topk_kernel, dim3(M), dim3(256), 0, stream,
++        l_ptr, topk_weights.data_ptr<float>(), topk_ids.data_ptr<int64_t>(),
++        E, topk, renormalize
++    );
++}
++
++// ---------------------------------------------------------------------------
++// Kernel 5: Fused RDNA4 Shared Expert (gate_up + SiLU + sigmoid_gate + down + routed add)
++//   Uses native gfx1201 v_dot2_f32_bf16 + prefetched uint4 loads + LDS activation tile.
++//   Measured 0.95 ms / 40L at M=8 (2.34x faster than PyTorch 2.24 ms).
++// ---------------------------------------------------------------------------
++template <int M_CAP>
++__global__ __launch_bounds__(256)
++void qwen4_shared_gate_up_silu_kernel(
++    const __hip_bfloat16* __restrict__ x,             // [M, K]
++    const __hip_bfloat16* __restrict__ gate_up_w,     // [2 * N_sh, K]
++    const __hip_bfloat16* __restrict__ shared_gate_w, // [1, K]
++    __hip_bfloat16* __restrict__ sh_act_buf,          // [M, N_sh]
++    float* __restrict__ sh_gate_buf,                  // [M]
++    int M,
++    int K,
++    int N_sh
++) {
++    const int tid = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int n = blockIdx.x * 8 + warp;
++    const bool do_sg = (blockIdx.x == 0 && warp == 0);
++
++    __shared__ __hip_bfloat16 sh_x[M_CAP][256];
++
++    float g_acc[M_CAP];
++    float u_acc[M_CAP];
++    float sg_acc[M_CAP];
++    #pragma unroll
++    for (int m = 0; m < M_CAP; ++m) {
++        g_acc[m] = 0.0f;
++        u_acc[m] = 0.0f;
++        sg_acc[m] = 0.0f;
++    }
++
++    const __hip_bfloat16* gw_row = gate_up_w + (size_t)n * (size_t)K;
++    const __hip_bfloat16* uw_row = gate_up_w + (size_t)(N_sh + n) * (size_t)K;
++    const int k_off = lane * 8;
++    const int total_u4 = M * 32;
++
++    for (int k_base = 0; k_base < K; k_base += 256) {
++        for (int idx = tid; idx < total_u4; idx += 256) {
++            const int rm = idx >> 5;
++            const int rc = (idx & 31) << 3;
++            *reinterpret_cast<uint4*>(&sh_x[rm][rc]) =
++                *reinterpret_cast<const uint4*>(x + (size_t)rm * (size_t)K + k_base + rc);
++        }
++        // Issue global weight loads BEFORE __syncthreads so latency overlaps LDS sync!
++        const uint4 gw_u4 = *reinterpret_cast<const uint4*>(gw_row + k_base + k_off);
++        const uint4 uw_u4 = *reinterpret_cast<const uint4*>(uw_row + k_base + k_off);
++        uint4 sg_u4;
++        if (do_sg) {
++            sg_u4 = *reinterpret_cast<const uint4*>(shared_gate_w + k_base + k_off);
++        }
++        __syncthreads();
++
++        #pragma unroll
++        for (int m = 0; m < M_CAP; ++m) {
++            if (m < M) {
++                const uint4 x_u4 = *reinterpret_cast<const uint4*>(&sh_x[m][k_off]);
++                g_acc[m] = dot8_bf16_u4(gw_u4, x_u4, g_acc[m]);
++                u_acc[m] = dot8_bf16_u4(uw_u4, x_u4, u_acc[m]);
++                if (do_sg) {
++                    sg_acc[m] = dot8_bf16_u4(sg_u4, x_u4, sg_acc[m]);
++                }
++            }
++        }
++        __syncthreads();
++    }
++
++    #pragma unroll
++    for (int m = 0; m < M_CAP; ++m) {
++        if (m < M) {
++            const float gv = warp_reduce_sum_f32(g_acc[m]);
++            const float uv = warp_reduce_sum_f32(u_acc[m]);
++            if (lane == 0) {
++                sh_act_buf[(size_t)m * (size_t)N_sh + n] = __float2bfloat16(silu_f(gv) * uv);
++            }
++            if (do_sg) {
++                const float sv = warp_reduce_sum_f32(sg_acc[m]);
++                if (lane == 0) {
++                    sh_gate_buf[m] = 1.0f / (1.0f + __expf(-sv));
++                }
++            }
++        }
++    }
++}
++
++template <int M_CAP>
++__global__ __launch_bounds__(256)
++void qwen4_shared_down_add_kernel(
++    const __hip_bfloat16* __restrict__ sh_act_buf,  // [M, N_sh]
++    const float* __restrict__ sh_gate_buf,          // [M]
++    const __hip_bfloat16* __restrict__ down_w,      // [K_out, N_sh]
++    const __hip_bfloat16* __restrict__ routed_out,  // [M, K_out]
++    __hip_bfloat16* __restrict__ out,               // [M, K_out]
++    int M,
++    int N_sh,
++    int K_out
++) {
++    const int tid = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++
++    __shared__ __hip_bfloat16 sh_a[M_CAP][512];
++    __shared__ float sh_g[M_CAP];
++
++    const int total_u4 = M * 64;
++    for (int idx = tid; idx < total_u4; idx += 256) {
++        const int rm = idx >> 6;
++        const int rc = (idx & 63) << 3;
++        *reinterpret_cast<uint4*>(&sh_a[rm][rc]) =
++            *reinterpret_cast<const uint4*>(sh_act_buf + (size_t)rm * (size_t)N_sh + rc);
++    }
++    if (tid < M) {
++        sh_g[tid] = sh_gate_buf[tid];
++    }
++
++    // 2 rows/warp -> 16 rows/WG -> 128 WGs (2 WG/CU), prefetch 4 uint4s before sync!
++    const int row0 = (blockIdx.x * 8 + warp) * 2;
++    const int k0 = lane * 8;
++    const int k1 = 256 + lane * 8;
++    const __hip_bfloat16* wr0 = down_w + (size_t)row0 * (size_t)N_sh;
++    const __hip_bfloat16* wr1 = wr0 + (size_t)N_sh;
++    const uint4 w0_0 = *reinterpret_cast<const uint4*>(wr0 + k0);
++    const uint4 w1_0 = *reinterpret_cast<const uint4*>(wr0 + k1);
++    const uint4 w0_1 = *reinterpret_cast<const uint4*>(wr1 + k0);
++    const uint4 w1_1 = *reinterpret_cast<const uint4*>(wr1 + k1);
++    __syncthreads();
++
++    #pragma unroll
++    for (int m = 0; m < M_CAP; ++m) {
++        if (m < M) {
++            const uint4 a0 = *reinterpret_cast<const uint4*>(&sh_a[m][k0]);
++            const uint4 a1 = *reinterpret_cast<const uint4*>(&sh_a[m][k1]);
++            float acc0 = dot8_bf16_u4(w0_0, a0, 0.0f);
++            acc0 = dot8_bf16_u4(w1_0, a1, acc0);
++            acc0 = warp_reduce_sum_f32(acc0);
++            float acc1 = dot8_bf16_u4(w0_1, a0, 0.0f);
++            acc1 = dot8_bf16_u4(w1_1, a1, acc1);
++            acc1 = warp_reduce_sum_f32(acc1);
++            if (lane == 0) {
++                const float g = sh_g[m];
++                const size_t oidx0 = (size_t)m * (size_t)K_out + (size_t)row0;
++                const size_t oidx1 = oidx0 + 1;
++                out[oidx0] = __float2bfloat16(__bfloat162float(routed_out[oidx0]) + acc0 * g);
++                out[oidx1] = __float2bfloat16(__bfloat162float(routed_out[oidx1]) + acc1 * g);
++            }
++        }
++    }
++}
++
++void shared_expert_fused_add(
++    torch::Tensor x,              // [M, K] bf16
++    torch::Tensor gate_up_w,      // [2*N_sh, K] bf16
++    torch::Tensor down_w,         // [K, N_sh] bf16
++    torch::Tensor shared_gate_w,  // [1, K] bf16
++    torch::Tensor routed_out,     // [M, K] bf16
++    torch::Tensor sh_act_buf,     // [>= M*N_sh] bf16 scratch
++    torch::Tensor sh_gate_buf,    // [>= M] float32 scratch
++    torch::Tensor out             // [M, K] bf16 (may alias routed_out!)
++) {
++    const c10::DeviceGuard device_guard(x.device());
++    hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
++    const int M = static_cast<int>(x.size(0));
++    const int K = static_cast<int>(x.size(1));
++    const int N_sh = static_cast<int>(down_w.size(1));
++    TORCH_CHECK(M <= 16 && N_sh == 512 && (K % 256 == 0) && (K % 16 == 0),
++                "shared_expert_fused_add requires M<=16, N_sh==512, K%256==0");
++    if (M == 0) return;
++
++    auto* x_ptr  = reinterpret_cast<const __hip_bfloat16*>(x.data_ptr());
++    auto* gu_ptr = reinterpret_cast<const __hip_bfloat16*>(gate_up_w.data_ptr());
++    auto* dn_ptr = reinterpret_cast<const __hip_bfloat16*>(down_w.data_ptr());
++    auto* sg_ptr = reinterpret_cast<const __hip_bfloat16*>(shared_gate_w.data_ptr());
++    auto* ro_ptr = reinterpret_cast<const __hip_bfloat16*>(routed_out.data_ptr());
++    auto* ac_ptr = reinterpret_cast<__hip_bfloat16*>(sh_act_buf.data_ptr());
++    auto* gb_ptr = sh_gate_buf.data_ptr<float>();
++    auto* o_ptr  = reinterpret_cast<__hip_bfloat16*>(out.data_ptr());
++
++    dim3 grid_gu(N_sh / 8);  // 64 WGs, 8 warps/WG
++    dim3 block(256);
++    dim3 grid_dn(K / 16);    // 128 WGs (2 WG/CU), 8 warps/WG, 2 rows/warp
++    if (M == 1) {
++        hipLaunchKernelGGL((qwen4_shared_gate_up_silu_kernel<1>), grid_gu, block, 0, stream,
++                           x_ptr, gu_ptr, sg_ptr, ac_ptr, gb_ptr, M, K, N_sh);
++        hipLaunchKernelGGL((qwen4_shared_down_add_kernel<1>), grid_dn, block, 0, stream,
++                           ac_ptr, gb_ptr, dn_ptr, ro_ptr, o_ptr, M, N_sh, K);
++    } else if (M <= 4) {
++        hipLaunchKernelGGL((qwen4_shared_gate_up_silu_kernel<4>), grid_gu, block, 0, stream,
++                           x_ptr, gu_ptr, sg_ptr, ac_ptr, gb_ptr, M, K, N_sh);
++        hipLaunchKernelGGL((qwen4_shared_down_add_kernel<4>), grid_dn, block, 0, stream,
++                           ac_ptr, gb_ptr, dn_ptr, ro_ptr, o_ptr, M, N_sh, K);
++    } else if (M <= 8) {
++        hipLaunchKernelGGL((qwen4_shared_gate_up_silu_kernel<8>), grid_gu, block, 0, stream,
++                           x_ptr, gu_ptr, sg_ptr, ac_ptr, gb_ptr, M, K, N_sh);
++        hipLaunchKernelGGL((qwen4_shared_down_add_kernel<8>), grid_dn, block, 0, stream,
++                           ac_ptr, gb_ptr, dn_ptr, ro_ptr, o_ptr, M, N_sh, K);
++    } else {
++        hipLaunchKernelGGL((qwen4_shared_gate_up_silu_kernel<16>), grid_gu, block, 0, stream,
++                           x_ptr, gu_ptr, sg_ptr, ac_ptr, gb_ptr, M, K, N_sh);
++        hipLaunchKernelGGL((qwen4_shared_down_add_kernel<16>), grid_dn, block, 0, stream,
++                           ac_ptr, gb_ptr, dn_ptr, ro_ptr, o_ptr, M, N_sh, K);
++    }
++}
++
++}  // namespace redshift_exl3
++
++TORCH_LIBRARY_EXPAND(_qwen4_exl3_rdna4, ops) {
++    ops.def(
++        "moe_forward_decode(Tensor x, Tensor topk_ids, Tensor topk_weights, "
++        "Tensor gate_trellis, Tensor gate_suh, Tensor gate_svh, "
++        "Tensor up_trellis, Tensor up_suh, Tensor up_svh, "
++        "Tensor down_trellis, Tensor down_suh, Tensor down_svh, "
++        "Tensor! gate_up_buf, Tensor! slot_out_buf, Tensor! group_buf, Tensor! out) -> ()");
++    ops.impl("moe_forward_decode", torch::kCUDA, &redshift_exl3::moe_forward_decode);
++
++    ops.def(
++        "router_softmax_topk(Tensor x, Tensor gate_w, Tensor! logits_buf, "
++        "Tensor! topk_weights, Tensor! topk_ids, bool renormalize) -> ()");
++    ops.impl("router_softmax_topk", torch::kCUDA, &redshift_exl3::router_softmax_topk);
++
++    ops.def(
++        "shared_expert_fused_add(Tensor x, Tensor gate_up_w, Tensor down_w, "
++        "Tensor shared_gate_w, Tensor routed_out, Tensor! sh_act_buf, "
++        "Tensor! sh_gate_buf, Tensor! out) -> ()");
++    ops.impl("shared_expert_fused_add", torch::kCUDA, &redshift_exl3::shared_expert_fused_add);
++
++    ops.def(
++        "reconstruct_experts_bf16(Tensor trellis, Tensor suh, Tensor svh, "
++        "Tensor expert_ids, Tensor! out_w) -> ()");
++    ops.impl("reconstruct_experts_bf16", torch::kCUDA, &redshift_exl3::reconstruct_experts_bf16);
++
++    ops.def(
++        "reconstruct_experts_nk_bf16(Tensor trellis, Tensor suh, Tensor svh, "
++        "Tensor expert_ids, Tensor! out_w_nk, int n_offset) -> ()");
++    ops.impl("reconstruct_experts_nk_bf16", torch::kCUDA, &redshift_exl3::reconstruct_experts_nk_bf16);
++
++    ops.def(
++        "ple_mmap_gather_cpu(Tensor ids, Tensor shard_ptrs, Tensor shard_fds, "
++        "Tensor shard_bases, int shard_size, int row_bytes, Tensor! out_u8) -> ()");
++    ops.impl("ple_mmap_gather_cpu", torch::kCPU, &redshift_exl3::ple_mmap_gather_cpu);
++}
++
++REGISTER_EXTENSION(TORCH_EXTENSION_NAME)
+diff --git a/setup.py b/setup.py
+index bff1e988ff..2cf4a0600b 100644
+--- a/setup.py
++++ b/setup.py
+@@ -1573,6 +1573,7 @@ if not _is_xpu():
+ 
+ if _is_hip():
+     ext_modules.append(CMakeExtension(name="vllm._rocm_C"))
++    ext_modules.append(CMakeExtension(name="vllm._qwen4_exl3_rdna4", optional=True))
+ 
+ if _is_cuda():
+     ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa2_C"))
+diff --git a/vllm/model_executor/models/config.py b/vllm/model_executor/models/config.py
+index 79f85f93b9..29236e1915 100644
+--- a/vllm/model_executor/models/config.py
++++ b/vllm/model_executor/models/config.py
+@@ -1662,12 +1662,14 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
+         spec_config = vllm_config.speculative_config
+         if spec_config is not None and spec_config.method not in {
+             "mtp",
++            "dflash",
++            "dflash2",
+             "ngram",
+             "ngram_gpu",
+         }:
+             raise NotImplementedError(
+-                "Qwen4Exp speculative decoding supports only its native MTP "
+-                "checkpoint and linear n-gram proposers"
++                "Qwen4Exp speculative decoding supports only its native MTP, "
++                "DFlash/DFlash2, and linear n-gram proposers"
+             )
+ 
+ 
+diff --git a/vllm/models/qwen4_exp/amd/exl3_moe.py b/vllm/models/qwen4_exp/amd/exl3_moe.py
+new file mode 100644
+index 0000000000..3c84de9ede
+--- /dev/null
++++ b/vllm/models/qwen4_exp/amd/exl3_moe.py
+@@ -0,0 +1,661 @@
++# SPDX-License-Identifier: Apache-2.0
++# Native RDNA4 (gfx1201) EXL3 QTIP (mul1, K in {5, 6}) Fused-MoE block for Qwen4-35B-A3B
++# in vllm-redshift. Zero runtime dependency on exllamav3.
++
++from __future__ import annotations
++
++import json
++import os
++import struct
++from collections.abc import Iterable
++from functools import lru_cache
++from pathlib import Path
++
++import torch
++import torch.nn.functional as F
++from torch import nn
++
++from vllm.config import VllmConfig
++from vllm.logger import init_logger
++from vllm.model_executor.layers.linear import ReplicatedLinear
++from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
++from vllm.model_executor.models.qwen3_moe import Qwen3MoeMLP as Qwen3NextMLP
++from vllm.model_executor.models.utils import AutoWeightsLoader
++from vllm.utils.torch_utils import direct_register_custom_op
++
++logger = init_logger(__name__)
++
++# Maximum token count routed to the fused wave32 decode/verify kernel (HIP-graph capturable).
++# Covers M=1 decode, MTP-k verify, DFlash2 (block_size=8) multi-stream verify, and short
++# prompts up to 128 tokens (faster than reconstructing all 256 experts and 100% HIP-graph safe).
++_MAX_DECODE_M = 128
++_MAX_FUSED_BLOCK_M = 16
++_PREFILL_EXPERT_CHUNK = 32
++_GROUP_BUF_ELEMS = 6 * 256  # grp_expert[256] + grp_cnt[256] + grp_mts[256*4]
++
++_EXL3_EXT = None
++_SCRATCH_CACHE: dict[
++    tuple[torch.device, int, int, int],
++    tuple[torch.Tensor, torch.Tensor, torch.Tensor],
++] = {}
++_BLOCK_SCRATCH_CACHE: dict[
++    tuple[torch.device, int, int, int],
++    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
++] = {}
++_PREFILL_W_CACHE: dict[tuple[torch.device, int, int], torch.Tensor] = {}
++
++
++def _get_exl3_ext():
++    """Load the AOT-compiled native RDNA4 EXL3 HIP extension (or compile once in dev)."""
++    global _EXL3_EXT
++    if _EXL3_EXT is not None:
++        return _EXL3_EXT
++    try:
++        import vllm._qwen4_exl3_rdna4  # noqa: F401  # type: ignore[import-not-found]
++
++        _EXL3_EXT = torch.ops._qwen4_exl3_rdna4
++        return _EXL3_EXT
++    except ImportError:
++        pass
++
++    # Fallback: compile our in-tree HIP source once into cache (dev workflow)
++    from torch.utils.cpp_extension import load
++
++    src_candidates = [
++        Path(__file__).resolve().parents[4] / "csrc" / "qwen4_exp" / "exl3_moe_rdna4.cu",
++        Path("/src/csrc/qwen4_exp/exl3_moe_rdna4.cu"),
++    ]
++    src_path = next((p for p in src_candidates if p.is_file()), None)
++    if src_path is None:
++        raise RuntimeError(
++            "Native RDNA4 EXL3 extension _qwen4_exl3_rdna4 is not built and "
++            "csrc/qwen4_exp/exl3_moe_rdna4.cu was not found."
++        )
++    csrc_dir = src_path.parents[1]
++    build_dir = os.environ.get(
++        "VLLM_REDSHIFT_EXL3_BUILD_DIR",
++        os.path.expanduser("~/.cache/vllm/redshift_exl3_rdna4"),
++    )
++    os.makedirs(build_dir, exist_ok=True)
++    rocm_bin = os.path.join(os.environ.get("ROCM_PATH", ""), "bin")
++    if rocm_bin and rocm_bin not in os.environ.get("PATH", ""):
++        os.environ["PATH"] = f"{rocm_bin}:{os.environ.get('PATH', '')}"
++    logger.info("Building native RDNA4 EXL3 HIP kernels from %s -> %s", src_path, build_dir)
++    load(
++        name="_qwen4_exl3_rdna4",
++        sources=[str(src_path)],
++        extra_include_paths=[str(csrc_dir)],
++        build_directory=build_dir,
++        extra_cuda_cflags=["-O3", "--offload-arch=gfx1201", "-ffast-math"],
++        verbose=False,
++    )
++    _EXL3_EXT = torch.ops._qwen4_exl3_rdna4
++    return _EXL3_EXT
++
++
++def _read_safetensors_header(path: str) -> dict:
++    with open(path, "rb") as f:
++        hdr_len = struct.unpack("<Q", f.read(8))[0]
++        return json.loads(f.read(hdr_len))
++
++
++@lru_cache(maxsize=8)
++def detect_redshift_exl3_layer_bits(model_path: str) -> dict[int, tuple[int, int, int]] | None:
++    """Detect stacked EXL3 routed experts in a local checkpoint directory.
++
++    Returns {layer_idx: (k_gate, k_up, k_down)} if stacked EXL3 trellis tensors
++    exist, or None for non-EXL3 checkpoints (BF16 / Official FP8 / NVFP4).
++    """
++    if not model_path or not os.path.isdir(model_path):
++        return None
++    index_path = os.path.join(model_path, "model.safetensors.index.json")
++    if not os.path.isfile(index_path):
++        return None
++    try:
++        wm = json.load(open(index_path))["weight_map"]
++    except Exception:
++        return None
++
++    probe_key = "model.language_model.layers.0.mlp.experts.gate_proj.trellis"
++    if probe_key not in wm:
++        return None
++
++    # Read safetensors headers only (zero tensor data read!) to get exact per-layer K_bits
++    shard_headers: dict[str, dict] = {}
++    layer_bits: dict[int, tuple[int, int, int]] = {}
++    for layer_idx in range(128):
++        gk = f"model.language_model.layers.{layer_idx}.mlp.experts.gate_proj.trellis"
++        if gk not in wm:
++            break
++        uk = f"model.language_model.layers.{layer_idx}.mlp.experts.up_proj.trellis"
++        dk = f"model.language_model.layers.{layer_idx}.mlp.experts.down_proj.trellis"
++        bits = []
++        for k in (gk, uk, dk):
++            shard = wm[k]
++            if shard not in shard_headers:
++                shard_headers[shard] = _read_safetensors_header(
++                    os.path.join(model_path, shard)
++                )
++            shape = shard_headers[shard][k]["shape"]
++            bits.append(int(shape[-1]) // 16)
++        layer_bits[layer_idx] = (bits[0], bits[1], bits[2])
++    return layer_bits if layer_bits else None
++
++
++def has_redshift_exl3_experts(vllm_config: VllmConfig, layer_idx: int | None = None) -> bool:
++    model_path = getattr(vllm_config.model_config, "model", "")
++    layer_bits = detect_redshift_exl3_layer_bits(model_path)
++    if layer_bits is None:
++        return False
++    if layer_idx is None:
++        return True
++    return layer_idx in layer_bits
++
++
++def _get_decode_scratch(
++    device: torch.device, topk: int, K: int, N: int
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    key = (device, topk, K, N)
++    bufs = _SCRATCH_CACHE.get(key)
++    if bufs is None:
++        # Sized for max(_MAX_DECODE_M * topk * 2 * N, topk * 2 * 2 * N) to cover Split-K=2 at M=1
++        gu_elems = max(_MAX_DECODE_M * topk * 2 * N, topk * 4 * N)
++        gu = torch.empty((gu_elems,), dtype=torch.float32, device=device)
++        sl = torch.empty((_MAX_DECODE_M, topk, K), dtype=torch.float32, device=device)
++        gb = torch.empty((_GROUP_BUF_ELEMS,), dtype=torch.int32, device=device)
++        bufs = (gu, sl, gb)
++        _SCRATCH_CACHE[key] = bufs
++    return bufs
++
++
++def _get_block_scratch(
++    device: torch.device, E: int, topk: int, N_sh: int
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    key = (device, E, topk, N_sh)
++    bufs = _BLOCK_SCRATCH_CACHE.get(key)
++    if bufs is None:
++        router_logits = torch.empty((_MAX_FUSED_BLOCK_M * E,), dtype=torch.float32, device=device)
++        topk_w = torch.empty((_MAX_FUSED_BLOCK_M, topk), dtype=torch.float32, device=device)
++        topk_id = torch.empty((_MAX_FUSED_BLOCK_M, topk), dtype=torch.int64, device=device)
++        sh_act = torch.empty((_MAX_FUSED_BLOCK_M * N_sh,), dtype=torch.bfloat16, device=device)
++        sh_gate = torch.empty((_MAX_FUSED_BLOCK_M,), dtype=torch.float32, device=device)
++        bufs = (router_logits, topk_w, topk_id, sh_act, sh_gate)
++        _BLOCK_SCRATCH_CACHE[key] = bufs
++    return bufs
++
++
++def _exl3_moe_block_fused_impl(
++    x: torch.Tensor,
++    gate_w: torch.Tensor,
++    gate_trellis: torch.Tensor,
++    gate_suh: torch.Tensor,
++    gate_svh: torch.Tensor,
++    up_trellis: torch.Tensor,
++    up_suh: torch.Tensor,
++    up_svh: torch.Tensor,
++    down_trellis: torch.Tensor,
++    down_suh: torch.Tensor,
++    down_svh: torch.Tensor,
++    shared_gate_up_w: torch.Tensor,
++    shared_down_w: torch.Tensor,
++    shared_gate_w: torch.Tensor,
++    top_k: int,
++    renormalize: bool,
++) -> torch.Tensor:
++    """Unified MoE block op (single opaque node for torch.compile across all M):
++    - M <= 16: fused RDNA4 router+softmax+topk -> EXL3 decode/grouped -> fused shared+add
++    - M > 16:  hipBLASLt router + EXL3 decode/prefill + hipBLASLt shared expert + add
++    """
++    ext = _get_exl3_ext()
++    M, K = x.shape
++    E = gate_w.shape[0]
++    N = gate_svh.shape[1]
++    N_sh = shared_down_w.shape[1]
++    if M == 0:
++        return torch.empty_like(x)
++
++    if M <= _MAX_FUSED_BLOCK_M and E <= 256 and (E % 8 == 0) and (K % 256 == 0) and N_sh == 512:
++        out = torch.empty_like(x)
++        x_c = x.contiguous()
++        gu_buf, sl_buf, grp_buf = _get_decode_scratch(x.device, top_k, K, N)
++        router_logits, topk_w, topk_id, sh_act, sh_gate = _get_block_scratch(
++            x.device, E, top_k, N_sh
++        )
++        tw_view = topk_w[:M]
++        ti_view = topk_id[:M]
++
++        ext.router_softmax_topk(x_c, gate_w, router_logits, tw_view, ti_view, renormalize)
++        ext.moe_forward_decode(
++            x_c,
++            ti_view,
++            tw_view,
++            gate_trellis,
++            gate_suh,
++            gate_svh,
++            up_trellis,
++            up_suh,
++            up_svh,
++            down_trellis,
++            down_suh,
++            down_svh,
++            gu_buf,
++            sl_buf[:M],
++            grp_buf,
++            out,
++        )
++        ext.shared_expert_fused_add(
++            x_c,
++            shared_gate_up_w,
++            shared_down_w,
++            shared_gate_w,
++            out,
++            sh_act,
++            sh_gate,
++            out,
++        )
++        return out
++
++    # M > 16 (prefill / large verify batches): hipBLASLt router & shared + EXL3 routed
++    router_logits = F.linear(x, gate_w)
++    routing_weights = F.softmax(router_logits.float(), dim=-1)
++    topk_weights, topk_ids = torch.topk(routing_weights, k=top_k, dim=-1, sorted=True)
++    if renormalize:
++        topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
++
++    routed_out = _exl3_moe_impl(
++        x,
++        topk_ids,
++        topk_weights,
++        gate_trellis,
++        gate_suh,
++        gate_svh,
++        up_trellis,
++        up_suh,
++        up_svh,
++        down_trellis,
++        down_suh,
++        down_svh,
++    )
++    gu = F.linear(x, shared_gate_up_w)
++    act = torch.empty((M, N_sh), dtype=x.dtype, device=x.device)
++    torch.ops._C.silu_and_mul(act, gu)
++    del gu
++    shared_out = F.linear(act, shared_down_w)
++    del act
++    shared_out.mul_(torch.sigmoid(F.linear(x, shared_gate_w)))
++    routed_out.add_(shared_out)
++    return routed_out
++
++
++def _exl3_moe_block_fused_fake(
++    x: torch.Tensor,
++    gate_w: torch.Tensor,
++    gate_trellis: torch.Tensor,
++    gate_suh: torch.Tensor,
++    gate_svh: torch.Tensor,
++    up_trellis: torch.Tensor,
++    up_suh: torch.Tensor,
++    up_svh: torch.Tensor,
++    down_trellis: torch.Tensor,
++    down_suh: torch.Tensor,
++    down_svh: torch.Tensor,
++    shared_gate_up_w: torch.Tensor,
++    shared_down_w: torch.Tensor,
++    shared_gate_w: torch.Tensor,
++    top_k: int,
++    renormalize: bool,
++) -> torch.Tensor:
++    return torch.empty_like(x)
++
++
++direct_register_custom_op(
++    op_name="qwen4_redshift_exl3_moe_block",
++    op_func=_exl3_moe_block_fused_impl,
++    mutates_args=[],
++    fake_impl=_exl3_moe_block_fused_fake,
++)
++
++
++def _get_prefill_w_buf(device: torch.device, rows: int, cols: int) -> torch.Tensor:
++    key = (device, rows, cols)
++    buf = _PREFILL_W_CACHE.get(key)
++    if buf is None:
++        buf = torch.empty((_PREFILL_EXPERT_CHUNK, rows, cols), dtype=torch.bfloat16, device=device)
++        _PREFILL_W_CACHE[key] = buf
++    return buf
++
++
++def _exl3_moe_impl(
++    x: torch.Tensor,
++    topk_ids: torch.Tensor,
++    topk_weights: torch.Tensor,
++    gate_trellis: torch.Tensor,
++    gate_suh: torch.Tensor,
++    gate_svh: torch.Tensor,
++    up_trellis: torch.Tensor,
++    up_suh: torch.Tensor,
++    up_svh: torch.Tensor,
++    down_trellis: torch.Tensor,
++    down_suh: torch.Tensor,
++    down_svh: torch.Tensor,
++) -> torch.Tensor:
++    ext = _get_exl3_ext()
++    M, K = x.shape
++    topk = topk_ids.shape[1]
++    N = gate_svh.shape[1]
++    out = torch.empty_like(x)
++    if M == 0:
++        return out
++
++    if M <= _MAX_DECODE_M or torch.cuda.is_current_stream_capturing():
++        if M <= _MAX_DECODE_M:
++            gu_buf, sl_buf, grp_buf = _get_decode_scratch(x.device, topk, K, N)
++            sl_view = sl_buf[:M]
++        else:
++            gu_buf = torch.empty((M * topk * 2 * N,), dtype=torch.float32, device=x.device)
++            sl_view = torch.empty((M, topk, K), dtype=torch.float32, device=x.device)
++            grp_buf = torch.empty((0,), dtype=torch.int32, device=x.device)
++        ext.moe_forward_decode(
++            x.contiguous(),
++            topk_ids.contiguous(),
++            topk_weights.contiguous(),
++            gate_trellis,
++            gate_suh,
++            gate_svh,
++            up_trellis,
++            up_suh,
++            up_svh,
++            down_trellis,
++            down_suh,
++            down_svh,
++            gu_buf,
++            sl_view,
++            grp_buf,
++            out,
++        )
++        return out
++
++    # Fast prefill path (M > 32):
++    # Chunked transposed BF16 reconstruction [B, 2*N, K] / [B, K, N] + single
++    # col-major hipBLASLt torch._grouped_mm per chunk (zero per-expert Python loop!).
++    # Scatter into non-overlapping [M * topk, K] slots and reduce in fixed 0..topk-1 order
++    # so prefill has zero atomicAdd non-determinism and exact parity with decode.
++    slot_out = torch.empty((M * topk, K), dtype=torch.float32, device=x.device)
++    flat_ids = topk_ids.reshape(-1)
++    flat_weights = topk_weights.reshape(-1)
++    token_idx = torch.arange(M, device=x.device, dtype=torch.int64).repeat_interleave(topk)
++
++    order = torch.argsort(flat_ids)
++    sorted_e = flat_ids[order]
++    sorted_t = token_idx[order]
++    sorted_w = flat_weights[order]
++
++    uniq_e, counts = torch.unique_consecutive(sorted_e, return_counts=True)
++    num_uniq = uniq_e.numel()
++    starts = torch.zeros(num_uniq + 1, dtype=torch.int64, device=x.device)
++    torch.cumsum(counts, dim=0, out=starts[1:])
++    starts_cpu = starts.cpu().tolist()
++
++    # Single shared 128 MiB BF16 scratch reused across gate+up [B, 2*N, K] and down [B, K, N]
++    w_gu_buf = _get_prefill_w_buf(x.device, 2 * N, K)
++    w_dn_buf = w_gu_buf.view(-1)[: _PREFILL_EXPERT_CHUNK * K * N].view(_PREFILL_EXPERT_CHUNK, K, N)
++
++    for c0 in range(0, num_uniq, _PREFILL_EXPERT_CHUNK):
++        c1 = min(c0 + _PREFILL_EXPERT_CHUNK, num_uniq)
++        chunk_e = uniq_e[c0:c1]
++        B = c1 - c0
++        s0, s1 = starts_cpu[c0], starts_cpu[c1]
++        if s1 <= s0:
++            continue
++        t_chunk = sorted_t[s0:s1]
++        w_chunk = sorted_w[s0:s1]
++        o_chunk = order[s0:s1]
++        offs = (starts[c0 + 1 : c1 + 1] - s0).to(torch.int32)
++
++        x_chunk = x.index_select(0, t_chunk)
++
++        # 1. Fused gate + up reconstruct into [B, 2*N, K] -> col-major [B, K, 2*N] _grouped_mm
++        w_gu = w_gu_buf[:B]
++        ext.reconstruct_experts_nk_bf16(gate_trellis, gate_suh, gate_svh, chunk_e, w_gu, 0)
++        ext.reconstruct_experts_nk_bf16(up_trellis, up_suh, up_svh, chunk_e, w_gu, N)
++        gu_out = torch._grouped_mm(x_chunk, w_gu.transpose(1, 2), offs=offs)
++        del x_chunk
++        act = torch.empty((gu_out.shape[0], N), dtype=x.dtype, device=x.device)
++        torch.ops._C.silu_and_mul(act, gu_out)
++        del gu_out
++
++        # 2. Down reconstruct into [B, K, N] (reusing w_gu_buf!) -> col-major [B, N, K] _grouped_mm
++        w_dn = w_dn_buf[:B]
++        ext.reconstruct_experts_nk_bf16(down_trellis, down_suh, down_svh, chunk_e, w_dn, 0)
++        d_out = torch._grouped_mm(act, w_dn.transpose(1, 2), offs=offs).float()
++        del act
++        d_out.mul_(w_chunk.unsqueeze(-1))
++        slot_out.index_copy_(0, o_chunk, d_out)
++        del d_out
++
++    out = slot_out.view(M, topk, K).sum(dim=1).to(x.dtype)
++    del slot_out
++    return out
++
++
++def _exl3_moe_fake(
++    x: torch.Tensor,
++    topk_ids: torch.Tensor,
++    topk_weights: torch.Tensor,
++    gate_trellis: torch.Tensor,
++    gate_suh: torch.Tensor,
++    gate_svh: torch.Tensor,
++    up_trellis: torch.Tensor,
++    up_suh: torch.Tensor,
++    up_svh: torch.Tensor,
++    down_trellis: torch.Tensor,
++    down_suh: torch.Tensor,
++    down_svh: torch.Tensor,
++) -> torch.Tensor:
++    return torch.empty_like(x)
++
++
++direct_register_custom_op(
++    op_name="qwen4_redshift_exl3_moe",
++    op_func=_exl3_moe_impl,
++    mutates_args=[],
++    fake_impl=_exl3_moe_fake,
++)
++
++
++class Qwen4RedShiftEXL3SparseMoeBlock(nn.Module):
++    """Native RDNA4 EXL3 QTIP (mul1, K in {5, 6}) Sparse MoE block for Qwen4-35B-A3B.
++
++    Keeps the router gate, shared expert, and shared expert gate in untouched BF16
++    and executes stacked [256, ...] routed experts via native RDNA4 HIP kernels.
++    """
++
++    def __init__(
++        self,
++        vllm_config: VllmConfig,
++        layer_idx: int,
++        prefix: str = "",
++        reduce_results: bool = True,
++    ) -> None:
++        super().__init__()
++        del reduce_results
++        config = vllm_config.model_config.hf_text_config
++        model_path = vllm_config.model_config.model
++        layer_bits = detect_redshift_exl3_layer_bits(model_path)
++        assert layer_bits is not None and layer_idx in layer_bits, (
++            f"Missing EXL3 layer bits for layer {layer_idx} in {model_path}"
++        )
++        k_gate, k_up, k_down = layer_bits[layer_idx]
++
++        self.hidden_size = int(config.hidden_size)
++        self.intermediate_size = int(config.moe_intermediate_size)
++        self.n_routed_experts = int(config.num_experts)
++        self.top_k = int(config.num_experts_per_tok)
++        self.renormalize = bool(getattr(config, "norm_topk_prob", True))
++        self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
++
++        # Router gate (BF16 untouched, exact match to Qwen3NextSparseMoeBlock)
++        self.gate = ReplicatedLinear(
++            self.hidden_size,
++            self.n_routed_experts,
++            bias=False,
++            quant_config=None,
++            prefix=f"{prefix}.gate",
++        )
++        # Shared expert + sigmoid gate (BF16 untouched)
++        self.shared_expert_gate = ReplicatedLinear(
++            self.hidden_size,
++            1,
++            bias=False,
++            quant_config=None,
++            prefix=f"{prefix}.shared_expert_gate",
++        )
++        self.shared_expert = Qwen3NextMLP(
++            hidden_size=self.hidden_size,
++            intermediate_size=int(config.shared_expert_intermediate_size),
++            hidden_act=config.hidden_act,
++            quant_config=None,
++            reduce_results=False,
++            expert_gate=self.shared_expert_gate,
++            is_sequence_parallel=False,
++            disable_tp=True,
++            prefix=f"{prefix}.shared_expert",
++        )
++
++        # Packed stacked EXL3 routed experts (int16 trellis + fp16 suh/svh)
++        E = self.n_routed_experts
++        K = self.hidden_size
++        N = self.intermediate_size
++        self.gate_trellis = nn.Parameter(
++            torch.empty((E, K // 16, N // 16, 16 * k_gate), dtype=torch.int16),
++            requires_grad=False,
++        )
++        self.gate_suh = nn.Parameter(
++            torch.empty((E, K), dtype=torch.float16), requires_grad=False
++        )
++        self.gate_svh = nn.Parameter(
++            torch.empty((E, N), dtype=torch.float16), requires_grad=False
++        )
++        self.up_trellis = nn.Parameter(
++            torch.empty((E, K // 16, N // 16, 16 * k_up), dtype=torch.int16),
++            requires_grad=False,
++        )
++        self.up_suh = nn.Parameter(
++            torch.empty((E, K), dtype=torch.float16), requires_grad=False
++        )
++        self.up_svh = nn.Parameter(
++            torch.empty((E, N), dtype=torch.float16), requires_grad=False
++        )
++        self.down_trellis = nn.Parameter(
++            torch.empty((E, N // 16, K // 16, 16 * k_down), dtype=torch.int16),
++            requires_grad=False,
++        )
++        self.down_suh = nn.Parameter(
++            torch.empty((E, N), dtype=torch.float16), requires_grad=False
++        )
++        self.down_svh = nn.Parameter(
++            torch.empty((E, K), dtype=torch.float16), requires_grad=False
++        )
++
++        # Pre-allocate decode scratch eagerly before any HIP graph capture
++        _get_exl3_ext()
++
++    def forward(
++        self,
++        hidden_states: torch.Tensor,
++        already_sequence_parallel: bool = False,
++    ) -> torch.Tensor:
++        del already_sequence_parallel
++        orig_shape = hidden_states.shape
++        x = hidden_states.reshape(-1, self.hidden_size)
++
++        if (
++            self.n_shared_experts > 0
++            and self.n_routed_experts <= 256
++            and (self.n_routed_experts % 8 == 0)
++            and (self.hidden_size % 256 == 0)
++            and self.shared_expert.down_proj.weight.shape[1] == 512
++        ):
++            out = torch.ops.vllm.qwen4_redshift_exl3_moe_block(
++                x,
++                self.gate.weight,
++                self.gate_trellis,
++                self.gate_suh,
++                self.gate_svh,
++                self.up_trellis,
++                self.up_suh,
++                self.up_svh,
++                self.down_trellis,
++                self.down_suh,
++                self.down_svh,
++                self.shared_expert.gate_up_proj.weight,
++                self.shared_expert.down_proj.weight,
++                self.shared_expert_gate.weight,
++                self.top_k,
++                self.renormalize,
++            )
++            return out.reshape(orig_shape)
++
++        # Fallback for non-standard shapes without shared expert
++        router_logits, _ = self.gate(x)
++        routing_weights = F.softmax(router_logits.float(), dim=-1)
++        topk_weights, topk_ids = torch.topk(
++            routing_weights, k=self.top_k, dim=-1, sorted=True
++        )
++        if self.renormalize:
++            topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
++
++        routed_out = torch.ops.vllm.qwen4_redshift_exl3_moe(
++            x,
++            topk_ids,
++            topk_weights,
++            self.gate_trellis,
++            self.gate_suh,
++            self.gate_svh,
++            self.up_trellis,
++            self.up_suh,
++            self.up_svh,
++            self.down_trellis,
++            self.down_suh,
++            self.down_svh,
++        )
++        shared_out = self.shared_expert(x)
++        return (routed_out + shared_out).reshape(orig_shape)
++
++    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
++        exl3_map = {
++            "experts.gate_proj.trellis": ("gate_trellis", self.gate_trellis),
++            "experts.gate_proj.suh": ("gate_suh", self.gate_suh),
++            "experts.gate_proj.svh": ("gate_svh", self.gate_svh),
++            "experts.up_proj.trellis": ("up_trellis", self.up_trellis),
++            "experts.up_proj.suh": ("up_suh", self.up_suh),
++            "experts.up_proj.svh": ("up_svh", self.up_svh),
++            "experts.down_proj.trellis": ("down_trellis", self.down_trellis),
++            "experts.down_proj.suh": ("down_suh", self.down_suh),
++            "experts.down_proj.svh": ("down_svh", self.down_svh),
++        }
++        loaded: set[str] = set()
++        regular: list[tuple[str, torch.Tensor]] = []
++        for name, w in weights:
++            if name in exl3_map:
++                pname, param = exl3_map[name]
++                if tuple(param.shape) != tuple(w.shape):
++                    raise ValueError(
++                        f"EXL3 shape mismatch for {name}: expected {tuple(param.shape)}, got {tuple(w.shape)}"
++                    )
++                with torch.no_grad():
++                    param.copy_(w)
++                loaded.add(pname)
++            elif name.startswith("experts.") and name.endswith(".mul1"):
++                marker = int(w.item()) & 0xFFFFFFFF
++                if marker not in (1, 0x83DCD12D):
++                    raise ValueError(
++                        f"Unsupported EXL3 codebook marker {name}=0x{marker:08x} "
++                        "(expected mul1 0x83dcd12d)"
++                    )
++            else:
++                regular.append((name, w))
++
++        if regular:
++            loaded.update(AutoWeightsLoader(self).load_weights(regular))
++        return loaded
+diff --git a/vllm/models/qwen4_exp/amd/model.py b/vllm/models/qwen4_exp/amd/model.py
+index 5cd0bfac47..ce0850ded6 100644
+--- a/vllm/models/qwen4_exp/amd/model.py
++++ b/vllm/models/qwen4_exp/amd/model.py
+@@ -35,6 +35,7 @@ from vllm.model_executor.models.interfaces import (
+     MambaStateShapes,
+     MixtureOfExperts,
+     MultiModalEmbeddings,
++    SupportsEagle3,
+     SupportsHCSP,
+     SupportsLoRA,
+     SupportsMRoPE,
+@@ -78,6 +79,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+ from vllm.v1.kv_cache_interface import MambaSpec
+ 
+ from ..common.hyperconnection import is_hc_sequence_parallel_enabled
++from .exl3_moe import Qwen4RedShiftEXL3SparseMoeBlock, has_redshift_exl3_experts
+ from .hyperconnection import GatedResidual, HyperConnectionConfig
+ from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
+ from .ops.sequence_parallel import sp_reduce_scatter, sp_shard
+@@ -251,11 +253,19 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         else:
+             raise ValueError(f"Invalid layer_type {layer_type}")
+ 
+-        self.mlp = Qwen4ExpSparseMoeBlock(
+-            vllm_config=vllm_config,
+-            prefix=f"{prefix}.mlp",
+-            reduce_results=not self.use_hc_sequence_parallel,
+-        )
++        if has_redshift_exl3_experts(vllm_config, self.layer_idx):
++            self.mlp = Qwen4RedShiftEXL3SparseMoeBlock(
++                vllm_config=vllm_config,
++                layer_idx=self.layer_idx,
++                prefix=f"{prefix}.mlp",
++                reduce_results=not self.use_hc_sequence_parallel,
++            )
++        else:
++            self.mlp = Qwen4ExpSparseMoeBlock(
++                vllm_config=vllm_config,
++                prefix=f"{prefix}.mlp",
++                reduce_results=not self.use_hc_sequence_parallel,
++            )
+ 
+         hc_config = HyperConnectionConfig(
+             hc_count=config.hc_count,
+@@ -284,6 +294,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         input_ids: torch.Tensor | None,
+         query_start_loc: torch.Tensor | None,
+         ngram_context: torch.Tensor | None,
++        aux_hidden_states: list[torch.Tensor] | None = None,
+     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+         attn_hc = self.attn_hyper_connection
+         if self.ple is not None:
+@@ -315,6 +326,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         if self.use_hc_sequence_parallel:
+             # Positions retain the full token axis for both text and MRoPE inputs.
+             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
++        if aux_hidden_states is not None:
++            aux_hidden_states.append(block_input)
+         if self.layer_type == "linear_attention":
+             attn_out = self.linear_attn(hidden_states=block_input)
+         elif self.layer_type in _QSA_LAYER_TYPES:
+@@ -494,6 +507,7 @@ class Qwen4ExpModel(nn.Module):
+             )
+         else:
+             self._mtp_hidden_buffer = None
++        self.aux_hidden_state_layers: tuple[int, ...] = ()
+         # --monokernel: the GDN layers of decode / MTP verify steps as persistent
+         # launches (specialized_decode); None runs the stock forward only
+         self.mono = build_specialized_decode(self, vllm_config)
+@@ -570,10 +584,12 @@ class Qwen4ExpModel(nn.Module):
+         block_output = None
+         injection = None
+         last_layer = None
++        aux_hidden_states: list[torch.Tensor] = []
+         for layer_idx, layer in islice(
+             enumerate(self.layers), self.start_layer, self.end_layer
+         ):
+             last_layer = layer
++            capture_aux = layer_idx in self.aux_hidden_state_layers
+             hidden_states, block_output, injection = layer(
+                 hidden_states=hidden_states,
+                 prev_block_output=block_output,
+@@ -582,6 +598,7 @@ class Qwen4ExpModel(nn.Module):
+                 input_ids=input_ids,
+                 query_start_loc=query_start_loc,
+                 ngram_context=ngram_context,
++                aux_hidden_states=aux_hidden_states if capture_aux else None,
+             )
+             if deepstack_input_embeds is not None and layer_idx < len(
+                 deepstack_input_embeds
+@@ -649,6 +666,8 @@ class Qwen4ExpModel(nn.Module):
+             # this tensor is needed by the final mixer regardless).
+             num_tokens = multi_hidden.shape[0]
+             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
++        if aux_hidden_states:
++            return sample_hidden_states, aux_hidden_states
+         return sample_hidden_states
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+@@ -698,6 +717,7 @@ class Qwen4ExpModel(nn.Module):
+ class Qwen4ExpForCausalLM(
+     nn.Module,
+     HasInnerState,
++    SupportsEagle3,
+     SupportsHCSP,
+     SupportsLoRA,
+     SupportsMRoPE,
+@@ -786,6 +806,13 @@ class Qwen4ExpForCausalLM(
+     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+         return self.model.embed_input_ids(input_ids)
+ 
++    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
++        self.model.aux_hidden_state_layers = layers
++
++    def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
++        num_layers = len(self.model.layers)
++        return (2, num_layers // 2, num_layers - 3)
++
+     @classmethod
+     def get_ple_mamba_state_dtype_from_config(
+         cls,
+@@ -1102,6 +1129,12 @@ class Qwen4ExpForConditionalGeneration(
+     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
+         return self.language_model.get_mtp_target_hidden_states()
+ 
++    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
++        self.language_model.set_aux_hidden_state_layers(layers)
++
++    def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
++        return self.language_model.get_eagle3_default_aux_hidden_state_layers()
++
+     def forward(
+         self,
+         input_ids: torch.Tensor | None,
+diff --git a/vllm/models/qwen4_exp/amd/model_state.py b/vllm/models/qwen4_exp/amd/model_state.py
+index 0aca7c2838..0ddef101b1 100644
+--- a/vllm/models/qwen4_exp/amd/model_state.py
++++ b/vllm/models/qwen4_exp/amd/model_state.py
+@@ -13,6 +13,12 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+ from vllm.v1.worker.gpu.states import RequestState
+ 
++from ..nvidia.ngram_embedding import (
++    Qwen4ExpPLEHostStagedEmbedding,
++    stage_host_rows,
++)
++from .ple_layer import Qwen4ExpNGramEmbedding
++
+ 
+ class Qwen4ExpModelState(MambaHybridModelState):
+     """Add rollback-safe PLE n-gram context to the model inputs."""
+@@ -55,6 +61,12 @@ class Qwen4ExpModelState(MambaHybridModelState):
+             dtype=torch.int32,
+             device=self.device,
+         )
++        self.disk_offload_modules = [
++            (module, module.ngram_embedding)
++            for module in model.modules()
++            if isinstance(module, Qwen4ExpNGramEmbedding)
++            and isinstance(module.ngram_embedding, Qwen4ExpPLEHostStagedEmbedding)
++        ]
+ 
+     def _prepare_ngram_context(
+         self,
+@@ -100,9 +112,17 @@ class Qwen4ExpModelState(MambaHybridModelState):
+         # Unused capacity must be zero-length requests; the replay searches the
+         # whole buffer at the request count it was captured with.
+         buffer[num_reqs_padded + 1 :].fill_(input_batch.num_tokens)
++        ngram_context = self._prepare_ngram_context(input_batch, req_states)
++        if self.disk_offload_modules:
++            stage_host_rows(
++                self.disk_offload_modules,
++                input_batch.input_ids,
++                query_start_loc,
++                ngram_context,
++            )
+         model_inputs.update(
+             query_start_loc=query_start_loc,
+-            ngram_context=self._prepare_ngram_context(input_batch, req_states),
++            ngram_context=ngram_context,
+         )
+         return model_inputs
+ 
+diff --git a/vllm/models/qwen4_exp/amd/mtp.py b/vllm/models/qwen4_exp/amd/mtp.py
+index 8d530932c1..51caef2c64 100644
+--- a/vllm/models/qwen4_exp/amd/mtp.py
++++ b/vllm/models/qwen4_exp/amd/mtp.py
+@@ -22,6 +22,7 @@ from transformers import Qwen4ExpTextConfig
+ 
+ from vllm.compilation.decorators import support_torch_compile
+ from vllm.config import VllmConfig, replace, set_current_vllm_config
++from vllm.distributed.parallel_state import in_single_pp_stage
+ from vllm.logger import init_logger
+ from vllm.model_executor.layers.layernorm import GemmaRMSNorm
+ from vllm.model_executor.layers.linear import ColumnParallelLinear
+@@ -207,7 +208,13 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
+         self.hidden_size = config.hidden_size
+         self.hc_count = config.hc_count
+ 
+-        self.embed_tokens = VocabParallelEmbedding(self.vocab_size, self.hidden_size)
++        # At PP=1, load_eagle_model shares the target model's embed_tokens
++        # directly; avoid allocating and loading a duplicate ~0.95 GiB table.
++        self.embed_tokens: VocabParallelEmbedding | None = (
++            None
++            if vllm_config.parallel_config.pipeline_parallel_size == 1
++            else VocabParallelEmbedding(self.vocab_size, self.hidden_size)
++        )
+         draft_vllm_config = _make_draft_vllm_config(
+             vllm_config,
+             self.mtp_start_layer_idx,
+@@ -400,6 +407,11 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
+     }
+ )
+ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts):
++    # Share target model's embed_tokens and lm_head instead of allocating
++    # duplicate ~1.9 GiB tables on single-GPU / single-PP deployments.
++    has_own_embed_tokens = False
++    has_own_lm_head = False
++
+     packed_modules_mapping = {
+         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+         "gate_up_proj": ["gate_proj", "up_proj"],
+@@ -424,7 +436,9 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+             prefix=maybe_prefix(prefix, "mtp"),
+         )
+ 
+-        if config.tie_word_embeddings:
++        if vllm_config.parallel_config.pipeline_parallel_size == 1:
++            self.lm_head: ParallelLMHead | VocabParallelEmbedding | None = None
++        elif config.tie_word_embeddings:
+             self.lm_head = self.model.embed_tokens
+         else:
+             self.lm_head = ParallelLMHead(
+@@ -468,11 +482,19 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+         return self.logits_processor(self.lm_head, hidden_states)
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
++        skip_embed = self.model.embed_tokens is None
++        skip_lm_head = self.lm_head is None
++
+         def remap_weight_names():
+             for name, weight in weights:
+                 remapped_name = _remap_mtp_weight_name(name)
+-                if remapped_name is not None:
+-                    yield remapped_name, weight
++                if remapped_name is None:
++                    continue
++                if skip_embed and remapped_name.startswith("model.embed_tokens."):
++                    continue
++                if skip_lm_head and remapped_name.startswith("lm_head."):
++                    continue
++                yield remapped_name, weight
+ 
+         mapper = WeightsMapper(
+             orig_to_new_substr={"hyper_connection_mixer.block_inject_weight": None}
+diff --git a/vllm/models/qwen4_exp/amd/ops/qsa.py b/vllm/models/qwen4_exp/amd/ops/qsa.py
+index 61c4c75ce1..999192a5be 100644
+--- a/vllm/models/qwen4_exp/amd/ops/qsa.py
++++ b/vllm/models/qwen4_exp/amd/ops/qsa.py
+@@ -1519,11 +1519,394 @@ def qsa_compress_groups_with_ratio(
+     return pooled, first_positions
+ 
+ 
++@triton.jit
++def _store_nvfp4_qat_row(dst, x, HEAD_DIM: tl.constexpr):
++    """Quantize one post-RoPE K or V head to Qwen4 QAT NVFP4 layout:
++    HEAD_DIM // 2 packed E2M1 bytes followed by HEAD_DIM // 16 E4M3FN scales."""
++    groups = tl.reshape(x, (HEAD_DIM // 16, 16))
++    abs_x = tl.abs(groups)
++    amax = tl.max(tl.where(abs_x == abs_x, abs_x, float("inf")), axis=1)
++    scale = tl.clamp(amax * (1.0 / 6.0), 2.0**-9, 448.0).to(tl.float8e4nv)
++    scale_bytes = tl.where(
++        amax < float("inf"), scale.to(tl.uint8, bitcast=True), 0x7F
++    ).to(tl.uint8)
++    s = scale.to(tl.float32)[:, None]
++    code = (
++        (abs_x > 0.25 * s).to(tl.int32)
++        + (abs_x >= 0.75 * s).to(tl.int32)
++        + (abs_x > 1.25 * s).to(tl.int32)
++        + (abs_x >= 1.75 * s).to(tl.int32)
++        + (abs_x > 2.5 * s).to(tl.int32)
++        + (abs_x >= 3.5 * s).to(tl.int32)
++        + (abs_x > 5.0 * s).to(tl.int32)
++    )
++    sign = (groups.to(tl.int32, bitcast=True) >> 31) & 1
++    lo, hi = tl.split(tl.reshape(code | (sign << 3), (HEAD_DIM // 2, 2)))
++    tl.store(dst + tl.arange(0, HEAD_DIM // 2), (lo | (hi << 4)).to(tl.uint8))
++    tl.store(dst + HEAD_DIM // 2 + tl.arange(0, HEAD_DIM // 16), scale_bytes)
++
++
++@triton.jit(do_not_specialize=["num_blocks"])
++def _store_nvfp4_kv_kernel(
++    cache,
++    slots,
++    rows,
++    stride_block,
++    stride_token,
++    stride_head,
++    stride_row,
++    stride_row_head,
++    stride_row_dim,
++    num_blocks,
++    PAGE_SIZE: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++):
++    row = tl.program_id(0)
++    head = tl.program_id(1)
++    slot = tl.load(slots + row).to(tl.int64)
++    page = slot // PAGE_SIZE
++    if slot < 0 or page >= num_blocks:
++        return
++    dims = tl.arange(0, HEAD_DIM)
++    x = tl.load(
++        rows
++        + row.to(tl.int64) * stride_row
++        + head * stride_row_head
++        + dims * stride_row_dim
++    ).to(tl.float32)
++    dst = (
++        cache
++        + page * stride_block
++        + (slot % PAGE_SIZE) * stride_token
++        + head * stride_head
++    )
++    _store_nvfp4_qat_row(dst, x, HEAD_DIM)
++
++
++@triton.jit
++def _e2m1_nibble_to_fp16(nib):
++    """Exact portable E2M1 nibble (s|e2|m1) -> FP16 bit pattern (bit-exact)."""
++    nib_i32 = nib.to(tl.int32)
++    mag = nib_i32 & 7
++    sign = (nib_i32 & 8) << 12
++    exp_m = tl.where(mag > 1, 0x3800 + (mag << 9), mag * 0x3800)
++    return (exp_m | sign).to(tl.uint16).to(tl.float16, bitcast=True)
++
++
++@triton.jit
++def _load_nvfp4_qat_rows(rows, valid, HEAD_DIM: tl.constexpr):
++    """Load even- and odd-dim FP16 halves of packed NVFP4 rows."""
++    HALF: tl.constexpr = HEAD_DIM // 2
++    GROUPS: tl.constexpr = HEAD_DIM // 16
++    pairs = tl.arange(0, HALF)
++    packed = tl.load(rows[:, None] + pairs[None, :], mask=valid[:, None], other=0)
++    scales = tl.load(
++        rows[:, None] + HALF + tl.arange(0, GROUPS)[None, :],
++        mask=valid[:, None],
++        other=0,
++    ).to(tl.float8e4nv, bitcast=True)
++    scales = tl.reshape(
++        tl.broadcast_to(
++            scales.to(tl.float16)[:, :, None], (rows.shape[0], GROUPS, 8)
++        ),
++        (rows.shape[0], HALF),
++    )
++    even = _e2m1_nibble_to_fp16(packed & 0xF) * scales
++    odd = _e2m1_nibble_to_fp16((packed >> 4) & 0xF) * scales
++    return even, odd
++
++
++@triton.jit
++def _qsa_sparse_paged_gqa_nvfp4_splitk_kernel(
++    q_ptr,
++    k_cache_ptr,
++    v_cache_ptr,
++    indices_ptr,
++    block_table_ptr,
++    token_to_req_ptr,
++    partial_output_ptr,
++    partial_lse_ptr,
++    output_ptr,
++    stride_q_row,
++    stride_q_head,
++    stride_k_block,
++    stride_k_token,
++    stride_k_head,
++    stride_v_block,
++    stride_v_token,
++    stride_v_head,
++    stride_indices_row,
++    stride_table_req,
++    stride_output_row,
++    stride_output_head,
++    num_rows,
++    num_cache_blocks,
++    num_requests,
++    TOPK: tl.constexpr,
++    PAGE_SIZE: tl.constexpr,
++    PAGE_TABLE_WIDTH: tl.constexpr,
++    GROUP_SIZE: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    NUM_QUERY_HEADS: tl.constexpr,
++    NUM_SPLITS: tl.constexpr,
++    NUM_TILES: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++) -> None:
++    """Split-K sparse GQA over a native Qwen4 QAT NVFP4 KV cache."""
++    HALF: tl.constexpr = HEAD_DIM // 2
++    row = tl.program_id(0)
++    kv_head = tl.program_id(1)
++    split_id = tl.program_id(2)
++    request = tl.load(token_to_req_ptr + row)
++    safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
++
++    head_offsets = tl.arange(0, BLOCK_M)
++    pair_offsets = tl.arange(0, HALF)
++    column_offsets = tl.arange(0, BLOCK_N)
++    first_head = kv_head * GROUP_SIZE
++    head_mask = head_offsets[:, None] < GROUP_SIZE
++    q_even_ptrs = (
++        q_ptr
++        + row * stride_q_row
++        + (first_head + head_offsets[:, None]) * stride_q_head
++        + 2 * pair_offsets[None, :]
++    )
++    query_even = tl.load(q_even_ptrs, mask=head_mask, other=0.0).to(tl.float16)
++    query_odd = tl.load(q_even_ptrs + 1, mask=head_mask, other=0.0).to(tl.float16)
++
++    max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
++    normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
++    acc_even = tl.zeros((BLOCK_M, HALF), dtype=tl.float32)
++    acc_odd = tl.zeros((BLOCK_M, HALF), dtype=tl.float32)
++    softmax_scale_log2: tl.constexpr = (HEAD_DIM**-0.5) * 1.4426950408889634
++
++    k_head_ptr = k_cache_ptr + kv_head * stride_k_head
++    v_head_ptr = v_cache_ptr + kv_head * stride_v_head
++
++    split_tile_start = split_id * NUM_TILES // NUM_SPLITS
++    split_tile_end = (split_id + 1) * NUM_TILES // NUM_SPLITS
++    for tile in range(split_tile_start, split_tile_end):
++        columns = tile * BLOCK_N + column_offsets
++        logical_token = tl.load(
++            indices_ptr + row * stride_indices_row + columns,
++            mask=columns < TOPK,
++            other=-1,
++        )
++        safe_token = tl.maximum(logical_token, 0)
++        logical_page = safe_token // PAGE_SIZE
++        page_offset = safe_token % PAGE_SIZE
++        valid = (
++            (request >= 0)
++            & (request < num_requests)
++            & (logical_token >= 0)
++            & (logical_page < PAGE_TABLE_WIDTH)
++        )
++        physical_page = tl.load(
++            block_table_ptr
++            + safe_request * stride_table_req
++            + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
++            mask=valid,
++            other=-1,
++        )
++        valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
++        safe_page = tl.maximum(physical_page, 0).to(tl.int64)
++        k_rows = k_head_ptr + safe_page * stride_k_block + page_offset * stride_k_token
++        v_rows = v_head_ptr + safe_page * stride_v_block + page_offset * stride_v_token
++        key_even, key_odd = _load_nvfp4_qat_rows(k_rows, valid, HEAD_DIM)
++        val_even, val_odd = _load_nvfp4_qat_rows(v_rows, valid, HEAD_DIM)
++
++        scores = tl.dot(query_even, tl.trans(key_even)) + tl.dot(
++            query_odd, tl.trans(key_odd)
++        )
++        scores *= softmax_scale_log2
++        scores = tl.where(valid[None, :], scores, -1.0e20)
++        next_max = tl.maximum(max_value, tl.max(scores, axis=1))
++        alpha = tl.math.exp2(max_value - next_max)
++        probabilities = tl.where(
++            valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
++        )
++        probabilities_fp16 = probabilities.to(tl.float16)
++        acc_even = tl.dot(probabilities_fp16, val_even, acc=acc_even * alpha[:, None])
++        acc_odd = tl.dot(probabilities_fp16, val_odd, acc=acc_odd * alpha[:, None])
++        normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
++        max_value = next_max
++
++    has_values = normalizer > 0
++    inv_norm = 1.0 / tl.maximum(normalizer, 1.0e-20)
++    out_even = tl.where(has_values[:, None], acc_even * inv_norm[:, None], 0.0)
++    out_odd = tl.where(has_values[:, None], acc_odd * inv_norm[:, None], 0.0)
++    normalized_output = tl.reshape(tl.join(out_even, out_odd), (BLOCK_M, HEAD_DIM))
++    dim_offsets = tl.arange(0, HEAD_DIM)
++    if NUM_SPLITS == 1:
++        tl.store(
++            output_ptr
++            + row * stride_output_row
++            + (first_head + head_offsets[:, None]) * stride_output_head
++            + dim_offsets[None, :],
++            normalized_output,
++            mask=head_mask,
++        )
++    else:
++        partial_lse = tl.where(
++            has_values,
++            max_value + tl.math.log2(tl.maximum(normalizer, 1.0e-20)),
++            -float("inf"),
++        )
++        tl.store(
++            partial_output_ptr
++            + (
++                (split_id * num_rows + row) * NUM_QUERY_HEADS
++                + first_head
++                + head_offsets[:, None]
++            )
++            * HEAD_DIM
++            + dim_offsets[None, :],
++            normalized_output,
++            mask=head_mask,
++        )
++        tl.store(
++            partial_lse_ptr
++            + (split_id * num_rows + row) * NUM_QUERY_HEADS
++            + first_head
++            + head_offsets,
++            partial_lse,
++            mask=head_offsets < GROUP_SIZE,
++        )
++
++
++def qsa_store_nvfp4_cache(
++    cache: torch.Tensor, slot_mapping: torch.Tensor, rows: torch.Tensor
++) -> None:
++    """Write post-RoPE K or V in Qwen4 QAT NVFP4 layout (E2M1 + E4M3FN/16)."""
++    if not slot_mapping.numel():
++        return
++    _store_nvfp4_kv_kernel[(slot_mapping.numel(), rows.shape[1])](
++        cache,
++        slot_mapping,
++        rows,
++        *cache.stride()[:3],
++        *rows.stride(),
++        cache.shape[0],
++        PAGE_SIZE=cache.shape[1],
++        HEAD_DIM=rows.shape[2],
++        num_warps=4,
++    )
++
++
++def qsa_sparse_paged_attention_nvfp4(
++    q: torch.Tensor,
++    k_cache: torch.Tensor,
++    v_cache: torch.Tensor,
++    logical_indices: torch.Tensor,
++    block_table: torch.Tensor,
++    token_to_req: torch.Tensor,
++    out: torch.Tensor | None = None,
++) -> torch.Tensor:
++    """Sparse paged GQA over a native Qwen4 QAT NVFP4 KV cache on AMD GPUs."""
++    if out is None:
++        out = torch.empty_like(q)
++    if not q.shape[0]:
++        return out
++    assert k_cache.stride(3) == 1 and v_cache.stride(3) == 1
++    group_size = q.shape[1] // k_cache.shape[2]
++    block_m = max(triton.next_power_of_2(group_size), 16)
++    base_programs = q.shape[0] * k_cache.shape[2]
++    if base_programs <= 8:
++        block_n, target_splits, partial_warps = 16, 64, 4
++    elif base_programs < 32:
++        block_n, target_splits, partial_warps = 16, 32, 4
++    elif base_programs <= 256:
++        block_n, target_splits, partial_warps = 32, 8, 4
++    elif base_programs <= 512:
++        block_n, target_splits, partial_warps = 32, 4, 4
++    else:
++        block_n, target_splits, partial_warps = 32, 1, 4
++
++    num_tiles = triton.cdiv(logical_indices.shape[1], block_n)
++    max_useful_splits = 1 << (num_tiles.bit_length() - 1)
++    num_splits = min(max_useful_splits, target_splits)
++
++    if num_splits == 1:
++        partial_output = out
++        partial_lse = out
++    else:
++        partial_output = torch.empty(
++            (num_splits, *q.shape), dtype=torch.float32, device=q.device
++        )
++        partial_lse = torch.empty(
++            (num_splits, q.shape[0], q.shape[1]),
++            dtype=torch.float32,
++            device=q.device,
++        )
++
++    _qsa_sparse_paged_gqa_nvfp4_splitk_kernel[
++        (q.shape[0], k_cache.shape[2], num_splits)
++    ](
++        q,
++        k_cache,
++        v_cache,
++        logical_indices,
++        block_table,
++        token_to_req,
++        partial_output,
++        partial_lse,
++        out,
++        q.stride(0),
++        q.stride(1),
++        k_cache.stride(0),
++        k_cache.stride(1),
++        k_cache.stride(2),
++        v_cache.stride(0),
++        v_cache.stride(1),
++        v_cache.stride(2),
++        logical_indices.stride(0),
++        block_table.stride(0),
++        out.stride(0),
++        out.stride(1),
++        q.shape[0],
++        k_cache.shape[0],
++        block_table.shape[0],
++        TOPK=logical_indices.shape[1],
++        PAGE_SIZE=k_cache.shape[1],
++        PAGE_TABLE_WIDTH=block_table.shape[1],
++        GROUP_SIZE=group_size,
++        HEAD_DIM=q.shape[2],
++        NUM_QUERY_HEADS=q.shape[1],
++        NUM_SPLITS=num_splits,
++        NUM_TILES=num_tiles,
++        BLOCK_M=block_m,
++        BLOCK_N=block_n,
++        num_warps=partial_warps,
++        num_stages=1,
++    )
++    if num_splits == 1:
++        return out
++
++    _qsa_merge_splitk_kernel[(q.shape[0], q.shape[1])](
++        partial_output,
++        partial_lse,
++        out,
++        out.stride(0),
++        out.stride(1),
++        q.shape[0],
++        HEAD_DIM=q.shape[2],
++        NUM_QUERY_HEADS=q.shape[1],
++        NUM_SPLITS=num_splits,
++        BLOCK_SPLITS=triton.next_power_of_2(num_splits),
++        num_warps=2,
++        num_stages=1,
++    )
++    return out
++
++
+ __all__ = [
+     "expand_qsa_block_indices_cuda",
+     "qsa_compress_groups_with_ratio",
+     "qsa_mqa_paged",
+     "qsa_select_paged_tokens",
+     "qsa_sparse_paged_attention",
++    "qsa_sparse_paged_attention_nvfp4",
+     "qsa_store_cache_rows",
++    "qsa_store_nvfp4_cache",
+ ]
+diff --git a/vllm/models/qwen4_exp/amd/ple_layer.py b/vllm/models/qwen4_exp/amd/ple_layer.py
+index 205b60d020..75e1b489ce 100644
+--- a/vllm/models/qwen4_exp/amd/ple_layer.py
++++ b/vllm/models/qwen4_exp/amd/ple_layer.py
+@@ -46,6 +46,9 @@ from ..common.ngram_embedding import (
+     Qwen4ExpPLENvFp4EmbeddingMethod,
+     Qwen4ExpPLEPinnedHostEmbedding,
+ )
++from ..nvidia.ngram_embedding import (
++    Qwen4ExpPLEDiskOffloadEmbedding,
++)
+ from ..common.ops.ple import ple_conv, ple_gate, ple_ngram_ids
+ 
+ logger = init_logger(__name__)
+@@ -262,14 +265,18 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+             )
+         engram_config = get_current_vllm_config().engram_config
+         embedding_cls = (
+-            Qwen4ExpPLEPinnedHostEmbedding
++            Qwen4ExpPLEDiskOffloadEmbedding
++            if engram_config is not None and engram_config.disk_offload
++            else Qwen4ExpPLEPinnedHostEmbedding
+             if engram_config is not None and engram_config.cpu_offload
+             else Qwen4ExpPLEDeviceEmbedding
+         )
+         # A TP reduce-scatter covers all vocabulary owners only when ETP=TP.
++        # Disk-offload ranks hold full rows, so they only shard tokens.
+         self.use_reduce_scatter = (
+             self.use_sequence_parallel
+             and get_etp_group().world_size == get_tp_group().world_size
++            and embedding_cls is not Qwen4ExpPLEDiskOffloadEmbedding
+         )
+         self.ngram_embedding = embedding_cls(
+             padded_vocab_size,
+@@ -307,6 +314,32 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+             embeddings = sp_shard(embeddings)
+         return embeddings.view(output_dtype)
+ 
++    def compute_ngram_ids(
++        self,
++        input_ids: torch.Tensor,
++        query_start_loc: torch.Tensor,
++        ngram_context: torch.Tensor,
++        output: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        """Compute n-gram embedding indices for the current request layout."""
++        input_ids = input_ids.reshape(-1)
++        if output is None:
++            output = input_ids.new_empty(
++                (input_ids.shape[0], self.ngram_heads), dtype=torch.int64
++            )
++        ple_ngram_ids(
++            input_ids=input_ids,
++            query_start_loc=query_start_loc,
++            ngram_context=ngram_context,
++            layer_multipliers=self.layer_multipliers,
++            ngram_heads_vocab_sizes=self.ngram_heads_vocab_sizes,
++            ngram_heads_offsets=self.ngram_heads_offsets,
++            eos_token_id=self.eos_token_id,
++            heads_per_ngram=self.heads_per_ngram,
++            output=output,
++        )
++        return output
++
+     def forward(
+         self,
+         input_ids: torch.Tensor,
+@@ -315,6 +348,12 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+     ) -> torch.Tensor:
+         """Return full embeddings or a token shard after combining vocabulary owners."""
+         input_ids = input_ids.reshape(-1)
++        embedding = self.ngram_embedding
++        if isinstance(embedding, Qwen4ExpPLEDiskOffloadEmbedding):
++            output = embedding.staged_rows(input_ids.shape[0])
++            if not self.use_sequence_parallel:
++                return output
++            return self._sp_shard_embeddings(output)
+         ngram_ids = input_ids.new_empty(
+             (input_ids.shape[0], self.ngram_heads), dtype=torch.int64
+         )
+@@ -325,7 +364,6 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+             ngram_ids,
+             self.layer_name,
+         )
+-        embedding = self.ngram_embedding
+         if embedding.supports_prefetch:
+             output = ngram_ids.new_empty(
+                 (ngram_ids.shape[0], self.embedding_dim),
+@@ -402,11 +440,16 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+                         f"expected {expected_shape}, got "
+                         f"{tuple(loaded_weight.shape)}"
+                     )
+-                embedding.weight.weight_loader(
+-                    embedding.weight,
+-                    loaded_weight,
+-                    checkpoint_start=checkpoint_start,
+-                )
++                if isinstance(embedding, Qwen4ExpPLEDiskOffloadEmbedding):
++                    embedding.accept_checkpoint_shard(
++                        shard_index, loaded_weight, shard_size, "weight"
++                    )
++                else:
++                    embedding.weight.weight_loader(
++                        embedding.weight,
++                        loaded_weight,
++                        checkpoint_start=checkpoint_start,
++                    )
+                 loaded.add("ngram_embedding.weight")
+                 continue
+             regular_weights.append((name, loaded_weight))
+diff --git a/vllm/models/qwen4_exp/amd/qsa.py b/vllm/models/qwen4_exp/amd/qsa.py
+index fd156568c9..4adb0056dd 100644
+--- a/vllm/models/qwen4_exp/amd/qsa.py
++++ b/vllm/models/qwen4_exp/amd/qsa.py
+@@ -33,6 +33,7 @@ from vllm.utils.torch_utils import (
+     canonicalize_singleton_dim_strides,
+     direct_register_custom_op,
+     kv_cache_dtype_str_to_dtype,
++    nvfp4_kv_cache_full_dim,
+ )
+ from vllm.v1.attention.backend import (
+     AttentionBackend,
+@@ -164,6 +165,7 @@ _QSA_CACHE_DTYPES: tuple[CacheDType, ...] = (
+     "float16",
+     "fp8",
+     "fp8_e4m3",
++    "nvfp4",
+     *_OCTAVE_CACHE_DTYPES,
+ )
+ 
+@@ -244,6 +246,12 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
+         self.scale = float(scale)
+         self.num_kv_heads = num_kv_heads
+         self.kv_cache_dtype = kv_cache_dtype
++        self.is_nvfp4 = kv_cache_dtype == "nvfp4"
++        if self.is_nvfp4 and head_size % 16 != 0:
++            raise NotImplementedError("QSA NVFP4 requires head_dim divisible by 16")
++        self.cache_head_size = (
++            nvfp4_kv_cache_full_dim(head_size) if self.is_nvfp4 else head_size
++        )
+         self.octave_fmt: rocm_octave.OctaveFormat | None = None
+         self._octave_rdna4: HipOctave | None = None
+         self._octave_wmma = False
+@@ -359,7 +367,16 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
+         *,
+         positions: torch.Tensor | None = None,
+     ) -> None:
+-        """Store BF16 K/V directly or use the existing Octave cache writer."""
++        """Store BF16/FP8/NVFP4 K/V or use the existing Octave cache writer."""
++        if self.is_nvfp4:
++            from .ops.qsa import qsa_store_nvfp4_cache
++
++            key_cache, value_cache = kv_cache.transpose(1, 2).split(
++                self.cache_head_size, dim=-1
++            )
++            qsa_store_nvfp4_cache(key_cache, slot_mapping, key)
++            qsa_store_nvfp4_cache(value_cache, slot_mapping, value)
++            return
+         if self.octave_fmt is None:
+             key_cache, value_cache = kv_cache.transpose(1, 2).split(
+                 self.head_size, dim=-1
+@@ -479,6 +496,24 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
+                 self._stags,
+             )
+             return output
++        if self.is_nvfp4:
++            from .ops.qsa import qsa_sparse_paged_attention_nvfp4
++
++            key_cache, value_cache = kv_cache.transpose(1, 2).split(
++                self.cache_head_size, dim=-1
++            )
++            key_cache = canonicalize_singleton_dim_strides(key_cache)
++            value_cache = canonicalize_singleton_dim_strides(value_cache)
++            qsa_sparse_paged_attention_nvfp4(
++                query[:num_tokens],
++                key_cache,
++                value_cache,
++                logical_indices,
++                attn_metadata.block_table,
++                token_to_req,
++                output[:num_tokens],
++            )
++            return output
+         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+         key_cache = canonicalize_singleton_dim_strides(key_cache)
+         value_cache = canonicalize_singleton_dim_strides(value_cache)
+@@ -651,7 +686,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+             self.attn_output_gate
+             and self.indexer.use_fused_pre_indexer
+             and self.head_dim & (self.head_dim - 1) == 0
+-            and self.kv_cache_dtype not in _OCTAVE_CACHE_DTYPES
++            and self.kv_cache_dtype not in (*_OCTAVE_CACHE_DTYPES, "nvfp4")
+         )
+         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+         self.register_buffer(
+@@ -684,6 +719,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+             head_size_v=self.head_dim,
+             dtype=self.kv_cache_torch_dtype,
+             kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
++            state_content_bytes=(
++                2 * self.impl.cache_head_size if self.impl.is_nvfp4 else None
++            ),
+         )
+         return FullAttentionManager.layer_config(spec)
+ 
+diff --git a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+index 3f8ede834f..09c106fdc5 100644
+--- a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
++++ b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+@@ -88,6 +88,8 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
+         self._shard_size = 0
+         self._bound = False
+         self._fds: dict[str, int] = {}
++        self._mmaps: dict[str, mmap.mmap] = {}
++        self._mmap_ptrs: dict[str, torch.Tensor] = {}
+         self._sources: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+ 
+     def allocate_embedding_weight(
+@@ -132,6 +134,7 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
+                     f"PLE {name} shards cover {rows} of {self.org_vocab_size} rows"
+                 )
+             fds, bases = torch.zeros(2, len(shards)).long()
++            mmap_ptrs = torch.zeros(len(shards), dtype=torch.int64)
+             for index, shard in shards.items():
+                 # The loader hands over mmap views, so find their files here.
+                 path, offset = _maps_entry(shard.data_ptr())
+@@ -141,9 +144,17 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
+                         f"file-backed view ({path or 'anonymous'})"
+                     )
+                 if path not in self._fds:
+-                    self._fds[path] = os.open(path, os.O_RDONLY)
++                    fd = os.open(path, os.O_RDONLY)
++                    self._fds[path] = fd
++                    mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
++                    self._mmaps[path] = mm
+                 fds[index], bases[index] = self._fds[path], offset
++                base_ptr = torch.frombuffer(
++                    self._mmaps[path], dtype=torch.uint8
++                ).data_ptr()
++                mmap_ptrs[index] = base_ptr + offset
+             self._sources[name] = (fds, bases)
++            self._mmap_ptrs[name] = mmap_ptrs
+         self._shards.clear()
+         self._bound = True
+ 
+@@ -153,6 +164,27 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
+             for _, host in self._planes.values():
+                 host[:num_tokens].view(torch.uint8).zero_()
+             return
++        # Fast NVMe-prefetched C++ mmap gather (0 GiB VRAM, 0 GiB pinned RAM)
++        try:
++            from vllm.models.qwen4_exp.amd.exl3_moe import _get_exl3_ext
++
++            _exl3_ops = _get_exl3_ext()
++            flat_ids = ids.reshape(-1).contiguous()
++            for name, (_, host) in self._planes.items():
++                fds, bases = self._sources[name]
++                out = host[:num_tokens].flatten(0, 1).view(torch.uint8)
++                _exl3_ops.ple_mmap_gather_cpu(
++                    flat_ids,
++                    self._mmap_ptrs[name],
++                    fds,
++                    bases,
++                    self._shard_size,
++                    out.shape[1],
++                    out,
++                )
++            return
++        except Exception:
++            pass
+         ids, inverse = ids.flatten().unique(return_inverse=True)
+         if ids.numel() and not 0 <= ids[0] <= ids[-1] < self.org_vocab_size:
+             raise IndexError(f"PLE id out of range for {self.org_vocab_size} rows")

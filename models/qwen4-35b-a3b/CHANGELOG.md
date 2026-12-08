@@ -1,0 +1,64 @@
+# Changelog — qwen4-35b-a3b
+
+## v0.3.0 (2026-12-08)
+
+All-in lossless Tier A decode optimization (`0.00000` target KLD regression — untouched BF16 target weights, untouched EXL3 routed experts): native RDNA4 `v_dot2_f32_bf16` fused router + shared-expert HIP kernels in a single `torch.compile`-opaque MoE block op, plus `577 GB/s` RDNA4 `fp8_per_tensor` DFlash2 draft `lm_head` (`ROCmFP8ScaledMMLinearKernel`). Cuts total `M=8` verify+draft step latency from **`28.2 ms` -> `22.25 ms` (`-21.1%`)**:
+
+- **Fused RDNA4 `v_dot2_f32_bf16` Router & Shared-Expert HIP Kernels (`csrc/qwen4_exp/exl3_moe_rdna4.cu`, `vllm/models/qwen4_exp/amd/exl3_moe.py`):**
+  - Added **Kernel 4 (`router_softmax_topk`)**: native `gfx1201` `v_dot2_f32_bf16` router GEMM + exact FP32 softmax + deterministic sorted top-K + renorm (`100.0%` top-K ID parity, `w_max_diff <= 8e-7`, `2.2–2.4×` faster than PyTorch: `1.20 -> 0.55 ms/40L` at `M=8`).
+  - Added **Kernel 5 (`shared_expert_fused_add`)**: fused BF16 `gate_up + SiLU*mul + sigmoid(shared_expert_gate) + down + in-place routed residual add` (`2.43–3.64×` faster than PyTorch: `2.24 -> 0.92 ms/40L` at `M=8`, `2.46 -> 0.68 ms/40L` at `M=1`).
+  - Unified router, EXL3 routed experts, and shared expert + add into a single opaque `torch.compile` custom op (`torch.ops.vllm.qwen4_redshift_exl3_moe_block`), eliminating inter-op compile glue and intermediate allocations across all 40 MoE layers (`-4.7 ms/step` end-to-end).
+- **Fast RDNA4 `fp8_per_tensor` Draft `lm_head` (`ROCmFP8ScaledMMLinearKernel`, 100% Target-Lossless):**
+  - Added `draft_lm_head_quantization: "fp8_per_tensor"` (`Fp8PerTensorOnlineLinearMethod`) to `SpeculativeConfig` / `online/lm_head.py`. On `gfx1201`, scalar-scale `torch._scaled_mm` saturates GDDR6 at **`577–590 GB/s` (`0.88 ms` at `M=7`)** — **`2.17×` faster than BF16 (`1.91 ms`)** and **`1.59×` faster than per-channel FP8 (`1.40 ms`)**, while keeping the target `lm_head` untouched BF16 and preserving identical acceptance length (`AL = 3.25` vs `3.20` BF16).
+  - Kept the 5 DFlash2 draft layers in BF16 (`1.11 ms` vs `1.33–1.38 ms` in FP8 on `gfx1201`).
+- **Clean KV Cache Startup (`core/0105-gpu-worker-empty-cache-before-kv-bytes.patch`):**
+  - Added `gc.collect(); torch.cuda.empty_cache()` after `profile_run()` when `kv_cache_memory_bytes` is set, eliminating spurious startup `HIPCachingAllocator` warnings. Tuned `model.env` to `KV_CACHE_BYTES=3420000000` (`266,146` KV tokens = `1.02×` of `262,144` w/ Vision + DFlash2) and `--max-num-batched-tokens 1024` for bulletproof concurrent 166K+ needle stability.
+- **Three Built-In Production Modes (`MODE=default|long_ctx|concurrent` in `model.env`):**
+  - **`MODE=default`:** `262,144` (`256K`) ctx, Vision + DFlash2, FP8 KV (`266,146` KV pool = `1.02×`, `--max-num-seqs 2`, `0.02014` KLD).
+  - **`MODE=long_ctx`:** **`524,288` (`512K`)** ctx, text-only (`--language-model-only`) + DFlash2, native RDNA4 QAT NVFP4 KV (`538,736` KV pool = `1.03×`, `146.1 / 205.4` Non-thinking, `137.6 / 243.3` Greedy, **`437,099`-tok NIAH `found=True` @ `1,359 tok/s`**, `0` OOM/faults).
+  - **`MODE=concurrent`:** `196,608` (`192K`) ctx, up to **4 concurrent streams**, text-only + DFlash2, NVFP4 KV (`431,215` KV pool = `2.19×` @ 192K, **4× parallel 512-tok decode: `244.6 tok/s` aggregate** / `61–89 tok/s` per stream, **`2/2` concurrent `171K` needles `found=True`**, `0` OOM/faults).
+- **Checkpoint Naming Correction (`RedShift-5bpw` -> `RedShift-6bpw`):**
+  - Renamed default `HF_MODEL`, `MODEL_DIR`, and `SERVED_NAME` to `Abhinand/Qwen4-35B-A3B-RedShift-6bpw` to accurately reflect the true overall GPU effective bpw (`5.969 bpw` text GPU / `6.095 bpw` core GPU / `6.152 bpw` all GPU weights with FP8 MTP, while routed EXL3 experts alone are `5.089 bpw`).
+- **Verified Quality & Performance (`v0.3.0` AOT image `381f14726e7e`):**
+  - **16,378-token exact KLD gate (default FP8 KV + BF16 GDN SSM):** **`mean_KLD = 0.02014` (`≤ 0.02050` PASS), `Top-1 = 95.08%`** (vs `v0.2.0`'s `0.02017` / `94.97%`); direct `M <= 16` fused MoE block KLD check (`max_num_batched_tokens=8`): **`mean_KLD = 0.01713`**.
+  - **`release-check.sh`:** `chat_391=True`, `tool_call=True`, decode **`story 96.9 / code 175.4 (+31.1%) / explain 109.1 tok/s`**, prefill `1,428 / 1,400 / 1,376 tok/s`, **`2/2` concurrent `166K` needles found**.
+  - **Qwen4 Recommended Sampling (`v0.3.0-qwen4-sampling-fp8-262k.json`):**
+    - **Non-thinking (`T=0.7, top_p=0.80, top_k=20, pp=1.5`):** **`158.7` mean / `202.4` peak tok/s** (vs `v0.2.0` `149.4 / 187.9`).
+    - **Thinking (`T=1.0, top_p=0.95, top_k=20`):** **`122.9` mean / `191.9` peak tok/s** (`132.6 / 214.6` across repeated `T=1.0` run; `AL = 3.25`).
+    - **Greedy (`T=0.0`):** **`142.8` mean / `244.0` peak tok/s** (vs `v0.2.0` `136.6 / 213.3`).
+    - **Long-context NIAH (`209,099` tokens):** **`found=True`**, **`158.5 tok/s` decode** at 209K context!
+
+## v0.2.0 (2026-12-08)
+
+`262,144`-token default context (FP8 KV), faster `M=3..32` speculative verification via 16 KB LDS grouped-expert EXL3 HIP kernels, Qwen4-recommended DFlash2 `block` + `probabilistic` sampling, and native RDNA4 Triton support for Qwen4's QAT `--kv-cache-dtype nvfp4` (`481,890` tokens / `448K` with Vision + DFlash2 in 100% VRAM):
+
+- **16 KB LDS Grouped-Expert EXL3 Verify Kernels (`csrc/qwen4_exp/exl3_moe_rdna4.cu`):**
+  - Added GPU-side 1-block slot grouper (`exl3_group_slots_kernel`, HIP-graph safe, zero host sync) + `exl3_moe_gate_up_grouped_kernel<K_BITS>` (`16 KB` LDS, 4 WG/CU occupancy on RDNA4) and `exl3_moe_swiglu_down_grouped_kernel<K_BITS>` (`4 KB` LDS) for `M = 3..32` (`S <= 256`).
+  - Bit-exact parity (`max_diff = 0.000000`) vs ungrouped kernels on both `K=5` and `K=6`; `1.44x` faster at `M=8` (`8.69 -> 6.03 ms/40L`), `1.81x` faster at `M=16`, `2.13x` faster at `M=32`. Cuts target `M=8` verify step from `28.45 ms` to `22.15 ms` (`-22%`).
+  - Halved prefill weight scratch (`_PREFILL_EXPERT_CHUNK = 32`, `-128 MiB` permanent VRAM) and freed intermediate chunk tensors immediately.
+- **FP8 KV + `1× 262,144` Context Default (Passes `≤ 0.02050` Exact KLD Gate):**
+  - Default `model.env` now serves `--kv-cache-dtype fp8 --mamba-ssm-cache-dtype bfloat16 --attention-config '{"indexer_kv_dtype":"fp8"}'` with `MAX_MODEL_LEN=262144` and `3.30 GiB` KV (`273,066` KV tokens = `1.04×` of `262,144` with Vision + DFlash2, `0` OOM warnings).
+  - Verified against the 16,378-token exact BF16 reference: **`mean_KLD = 0.02017` (`Top-1 = 94.97%`, `≤ 0.02050` PASS)**; `2/2` concurrent `166K`-token NIAH needles passed in `release-check.sh`.
+- **DFlash2 Block Verification + Probabilistic Drafting + Shared BF16 `lm_head`:**
+  - Enabled `"rejection_sample_method":"block","draft_sample_method":"probabilistic"` for high acceptance under Qwen4's recommended Thinking (`T=1.0`) and Non-thinking (`T=0.7`) sampling, and shared the target's BF16 `lm_head` (`+0.49 GiB` VRAM reclaimed for 262K+ headroom).
+  - Measured on final `v0.2.0` image (512 tok across 5 domains):
+    - **Non-thinking (`T=0.7, top_p=0.80, top_k=20, presence_penalty=1.5`):** **`149.4 tok/s` mean / `187.9 tok/s` peak** (`math 187.9`, `json 177.5`, `code_edit 165.9`, `code 149.7`, `prose 66.1`).
+    - **Thinking (`T=1.0, top_p=0.95, top_k=20`):** **`119.2 tok/s` mean / `206.1 tok/s` peak** (`math 206.1`, `code 102.0`, `json 101.9`, `code_edit 99.1`, `prose 87.0`).
+    - **Greedy (`T=0.0`):** **`136.6 tok/s` mean / `213.3 tok/s` peak**; `release-check.sh` decode jumped to `93.5 / 133.8 / 102.2 tok/s` (`+10.4%` story, `+10.2%` code vs `v0.1.0` DFlash2).
+- **Native RDNA4 QAT NVFP4 KV Cache (`--kv-cache-dtype nvfp4`, Opt-In `448K` in 100% VRAM):**
+  - Added portable RDNA4 Triton kernels (`qsa_store_nvfp4_cache`, `qsa_sparse_paged_attention_nvfp4`) in `vllm/models/qwen4_exp/amd/` implementing Qwen4's native QAT NVFP4 KV format (`E2M1` + `E4M3FN`/16 block scales, exact vs FP32 reference, `0.000000` run-to-run diff).
+  - Unlocks **`481,890` KV tokens (`1.05×` of `448K` = `458,752`) WITH Vision + DFlash2 in `3.30 GiB` VRAM** (`136.7 tok/s` mean / `185.9 tok/s` peak Non-thinking, `112.6` / `183.4` Thinking, `1,932 tok/s` prefill at `399K` context; exact 16,378-tok KLD vs BF16 KV = `0.02484`).
+
+## v0.1.0 (2026-12-08)
+
+Initial native 1x Radeon AI PRO R9700 (`gfx1201`, RDNA4, 32 GiB) port for `Qwen4-35B-A3B-RedShift-6bpw` (originally named `RedShift-5bpw` before correcting to true overall GPU bpw in `v0.3.0`):
+
+- **Native RDNA4 EXL3 QTIP (`mul1`, `K ∈ {5, 6}`) Fused-MoE HIP kernels** (`csrc/qwen4_exp/exl3_moe_rdna4.cu`, zero `exllamav3` runtime dependency, AOT-built as `vllm._qwen4_exl3_rdna4` via CMake):
+  - Wave32 coalesced `__shfl` trellis decode + RDNA4 `v_dot2_f32_f16` (`__builtin_amdgcn_fdot2`) + Split-K=2 for `M=1` decode (`42.8 us/L`, `1.61x` faster) and HIP-graph-safe multi-row verify up to `M=128`.
+  - 32 KB XOR-swizzled LDS transposed BF16 expert reconstruction + fused gate/up col-major `torch._grouped_mm` + deterministic fixed-order slot reduction (`2.0–2.6x` faster prefill, `~2,000 tok/s` at 8K/32K, `0.000000` run-to-run diff).
+  - Verified on the final AOT production image against the 16,378-token BF16 reference: `mean_KLD = 0.01990` (`≤ 0.02050` gate, `Top-1 = 95.29%`).
+- **Disk-offloaded FP8 PLE embeddings on ROCm** with parallel `posix_fadvise(POSIX_FADV_WILLNEED)` + zero-syscall C++ `mmap` gather (`0 GiB` VRAM, `0 GiB` pinned RAM).
+- **Lossless speculative decoding (MTP-3 + DFlash2):**
+  - Reclaimed `1.89 GiB` duplicate BF16 `embed_tokens`/`lm_head` allocation in `Qwen4ExpMTP` at `PP=1` + added R9700 Triton FP8 MoE config (`E=256, N=512`).
+  - Integrated `SupportsEagle3` attention-input HC-mix taps on `Qwen4ExpModel` for `RadixArk/Qwen4-35B-A3B-Dflash2` (Apache-2.0), reclaimed `1.90 GiB` duplicate DFlash `embed_tokens`/`lm_head`, and enabled mathematically lossless `draft_lm_head_quantization="fp8"` on DFlash2 (`135 tok/s` mean, `217 tok/s` math).
+- **Lossless defaults:** BF16 dense/attention/shared/`lm_head`/HC/vision, exact EXL3 routed experts, and BF16 KV cache (`~68K` tokens with DFlash2, `~100K` with MTP-3); opt-in `--kv-cache-dtype fp8` fits `265K` tokens (`1.01x` at `262,144`).

@@ -1,0 +1,24 @@
+{
+  "mode": "concurrent",
+  "max_model_len": 196608,
+  "max_num_seqs": 4,
+  "kv_cache_dtype": "nvfp4",
+  "concurrent_4x_512": {
+    "total_tokens": 2048,
+    "wall_s": 207.3,
+    "aggregate_tps": 244.7,
+    "per_stream_tps": [
+      89.3,
+      61.2,
+      75.2,
+      85.3
+    ]
+  },
+  "concurrent_2x_180k_needles": {
+    "wall_s": 207.3,
+    "stream1_tokens": 171068,
+    "stream1_found": true,
+    "stream2_tokens": 171068,
+    "stream2_found": true
+  }
+}
