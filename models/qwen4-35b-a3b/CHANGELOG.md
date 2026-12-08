@@ -1,5 +1,34 @@
 # Changelog — qwen4-35b-a3b
 
+## v0.4.0 (2026-12-08)
+
+**2× faster prefill, sharper lossless quality (`0.0195` KLD), `+0.96 GiB` freed VRAM by default, native `K=4` EXL3 readiness, and a single opt-in `VLLM_QWEN4_FP8_FAST=1` toggle (`3,344 tok/s` prefill, up to `282 tok/s` decode, `361K` FP8 KV pool):**
+
+- **Fused EXL3-to-BF16-WMMA Prefill Kernel (`csrc/qwen4_exp/exl3_moe_rdna4.cu`, `vllm/models/qwen4_exp/amd/exl3_moe.py`):**
+  - Replaced two-step BF16 expert reconstruction + `torch._grouped_mm` with a single-pass RDNA4 tensor-core prefill kernel (`moe_forward_prefill_wmma`, `K ∈ {4, 5, 6}`, `WMMA_M_TILE=128`, GPU-side tile scheduler with zero host sync, `__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12`, FP32 accumulation through output Hadamard, deterministic top-k reduction).
+  - MoE-only prefill speedup: **`6.28×` at `M=512`**, **`3.79×` at `M=1024`**, **`2.95×` at `M=2048`**, **`1.86×` at `M=4096`**.
+  - Keeping FP32 accumulation across the output Hadamard also **improved** exact 16,378-token KLD on `RedShift-6bpw` from `0.02014` down to **`0.01950`** (`Top-1 = 95.17%`).
+- **RDNA4 QSA Sparse Prefill Optimization (`vllm/models/qwen4_exp/amd/ops/qsa.py`):**
+  - Switched `_qsa_sparse_paged_gqa_splitk_kernel` to coalesced `[BLOCK_N, HEAD_DIM]` key loads, empty `-1` tile skipping, and `BLOCK_N=16` on `gfx1201` prefill (eliminating VGPR scratch spilling: **`1.58×` faster** on full 16K sparse, **`3.12×` faster** on 2K causal; decode `M=8` stays at `0.96 ms`).
+- **Zero-Copy Host-RAM `embed_tokens` (`VLLM_QWEN4_HOST_EMBED=1`, default on for RedShift TP=1):**
+  - Keeps the `970 MiB` BF16 input embedding table in pinned system RAM via vLLM's native UVA mapping (`get_accelerator_view_from_cpu_tensor`) and standard `F.embedding` (`0.00000` KLD, `~10 µs` at `M=8`, 100% HIP-graph safe).
+  - Frees **`0.96 GiB` VRAM** by default (lifting the default FP8 KV cache pool from `266K` to **`297K` tokens = `1.13×` @ 262K** with Vision + DFlash2 active, and enabling `--max-num-batched-tokens 2048`).
+- **Native `K=4` EXL3 Kernel Support (`K ∈ {4, 5, 6}`):**
+  - Added `K_BITS = 4` across all decode, grouped-verify, WMMA prefill, and BF16 reconstruct kernels (`0/256` bit mismatches, `0.999994` cos, **`1.20–1.21×` faster** than `K=5` at `M=8..16`), auto-detected from checkpoint safetensors headers — ready for upcoming `RedShift-4bpw` checkpoints.
+- **Single Opt-In Speed Toggle (`VLLM_QWEN4_FP8_FAST=1`, default `0` = lossless):**
+  - Quantizes only `GDN.in_proj_qkvz`, `QSA.qkv_proj`, and `lm_head` online to RDNA4 Per-Tensor FP8 (`ROCmFP8ScaledMMLinearKernel`), sharing the single FP8 `lm_head` directly with DFlash2 (`0` duplicate copy), while leaving sensitive attention `out_proj`/`o_proj`, `in_proj_ba`, `indexer`, `HC`, `shared_expert`, `router`, `ple`, and `visual` in BF16.
+  - Frees **`2.60 GiB` total VRAM** vs `v0.3.0` (`24.38 GiB` with Vision + DFlash2), unlocks **`360,694` FP8 KV tokens (`1.38×` @ 262K)** + `--max-num-batched-tokens 4096`, boosts decode by **`+10–16%`**, and holds exact 16,378-token KLD at **`0.02444`** (still beating Official FP8's `0.0264`).
+  - Added `core/0106-compilation-cache-qwen4-redshift-env-factors.patch` (`vllm/compilation/caching.py`) so switching `VLLM_QWEN4_*` flags never hits stale `torch.compile` AOT cache entries, and wired `VLLM_QWEN4_*` pass-through in `scripts/docker-args.sh` and `scripts/create-container.sh`.
+- **Verified Quality & Performance (`v0.4.0` AOT image `dc53003536de`):**
+  - **Default (Lossless, `VLLM_QWEN4_FP8_FAST=0`):**
+    - Exact 16,378-tok KLD: **`0.01950`** (`Top-1 = 95.17%`, sharper than `v0.3.0`'s `0.02014`).
+    - `release-check.sh` (`v0.4.0-20261208-1917-dc53003536de.json`): `chat_391=True`, `tool_call=True`, KV pool **`296,897` tok (`1.13×`)**, decode **story `99.3` / code `182.4` / explain `110.4` tok/s**, prefill **`3,031` / `2,770` / `2,614` tok/s** (4K/16K/64K, **`1.90–2.12×` vs `v0.3.0`**), **`2/2` concurrent `166K` needles found in `129.6s`** (**`2.23×` faster than `v0.3.0`'s `289.1s`**).
+    - Qwen4 Sampling (`v0.4.0-qwen4-sampling-fp8-262k.json`): Non-thinking **`158.7` / `202.2`**, Thinking **`133.2` / `215.9`**, Greedy **`145.7` / `252.7` tok/s**.
+  - **Opt-In FP8 Fast (`VLLM_QWEN4_FP8_FAST=1`):**
+    - Exact 16,378-tok KLD: **`0.02444`** (`Top-1 = 94.23%`, beats Official FP8 `0.0264`).
+    - `release-check.sh` (`v0.4.0-20261208-1921-dc53003536de.json`): `chat_391=True`, `tool_call=True`, KV pool **`360,694` tok (`1.38×`)**, decode **story `107.5` / code `165.6` / explain `125.0` tok/s**, prefill **`3,344` / `2,955` / `2,808` tok/s** (4K/16K/64K, **`2.04–2.34×` vs `v0.3.0`**), **`2/2` concurrent `166K` needles found in `126.3s`** (**`2.29×` faster**).
+    - Qwen4 Sampling (`v0.4.0-qwen4-sampling-fp8fast-262k.json`): Non-thinking **`174.9` / `219.9`** (`+10.2%` mean), Thinking **`135.9` / `209.5`**, Greedy **`156.3` / `282.2` tok/s** (`+15.7%` peak!).
+
 ## v0.3.0 (2026-12-08)
 
 All-in lossless Tier A decode optimization (`0.00000` target KLD regression — untouched BF16 target weights, untouched EXL3 routed experts): native RDNA4 `v_dot2_f32_bf16` fused router + shared-expert HIP kernels in a single `torch.compile`-opaque MoE block op, plus `577 GB/s` RDNA4 `fp8_per_tensor` DFlash2 draft `lm_head` (`ROCmFP8ScaledMMLinearKernel`). Cuts total `M=8` verify+draft step latency from **`28.2 ms` -> `22.25 ms` (`-21.1%`)**:

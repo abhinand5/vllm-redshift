@@ -1,0 +1,25 @@
+redshift patch: core/0106-compilation-cache-qwen4-redshift-env-factors.patch
+cut from: ad1d7b4053..65c73845f1 -- vllm/compilation/caching.py
+commits:
+  65c73845f1 Abhinand B: qwen4: v0.4.0 K=4 EXL3, BF16 WMMA prefill, RDNA4 QSA prefill, UVA host embed, VLLM_QWEN4_FP8_FAST toggle
+
+diff --git a/vllm/compilation/caching.py b/vllm/compilation/caching.py
+index 0a915e9fd6..d7d5c70995 100644
+--- a/vllm/compilation/caching.py
++++ b/vllm/compilation/caching.py
+@@ -436,6 +436,15 @@ def compute_env_and_config_hashes(
+     stay in sync.
+     """
+     env_factors = envs.compile_factors()
++    for _rs_var in (
++        "VLLM_QWEN4_HOST_EMBED",
++        "VLLM_QWEN4_FP8_FAST",
++        "VLLM_QWEN4_FP8_LM_HEAD",
++        "VLLM_QWEN4_FP8_DENSE",
++    ):
++        _rs_val = os.environ.get(_rs_var)
++        if _rs_val is not None:
++            env_factors[_rs_var] = _rs_val
+     env_hash = hash_factors(env_factors)
+     config_factors = vllm_config.compile_factors()
+     config_hash = hash_factors(config_factors)

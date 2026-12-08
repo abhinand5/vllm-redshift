@@ -1,8 +1,9 @@
 redshift patch: core/0103-spec-decode-dflash-and-eagle-vram-sharing.patch
-cut from: ad1d7b4053..c2e73ba33c -- vllm/config/speculative.py vllm/model_executor/layers/quantization/online/lm_head.py vllm/model_executor/models/qwen3_dflash.py vllm/v1/worker/gpu/spec_decode/dflash/config.py vllm/v1/worker/gpu/spec_decode/dflash/utils.py vllm/v1/worker/gpu/spec_decode/eagle/utils.py
+cut from: ad1d7b4053..65c73845f1 -- vllm/config/speculative.py vllm/model_executor/layers/quantization/online/lm_head.py vllm/model_executor/models/qwen3_dflash.py vllm/v1/worker/gpu/spec_decode/dflash/config.py vllm/v1/worker/gpu/spec_decode/dflash/utils.py vllm/v1/worker/gpu/spec_decode/eagle/utils.py
 commits:
   3b9a9b9916 Abhinand B: [SpecDecode] Reclaim duplicate DFlash/Eagle embed+lm_head VRAM at PP=1 and enable FP8 draft lm_head on DFlash
   c2e73ba33c Abhinand B: qwen4 rdna4: fused MoE block kernels + fp8_per_tensor draft lm_head + kv empty_cache
+  65c73845f1 Abhinand B: qwen4: v0.4.0 K=4 EXL3, BF16 WMMA prefill, RDNA4 QSA prefill, UVA host embed, VLLM_QWEN4_FP8_FAST toggle
 
 diff --git a/vllm/config/speculative.py b/vllm/config/speculative.py
 index ef8c22d516..33122c1075 100644
@@ -184,10 +185,18 @@ index 87851aef20..4d1e9d42fc 100644
  
      return dflash_model
 diff --git a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
-index bea6da875d..8fe2b9b4d0 100644
+index bea6da875d..49ca6c384f 100644
 --- a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
 +++ b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
-@@ -45,7 +45,7 @@ def _should_share(eagle: nn.Module, flag: str, draft, target) -> bool:
+@@ -9,6 +9,7 @@ from vllm.config import VllmConfig, replace
+ from vllm.distributed.parallel_state import in_single_pp_stage
+ from vllm.lora.layers.base import BaseLayerWithLoRA
+ from vllm.model_executor.layers.quantization.online.lm_head import (
++    _LM_HEAD_METHODS,
+     quantized_lm_head_copy,
+ )
+ from vllm.model_executor.model_loader import get_model
+@@ -45,7 +46,7 @@ def _should_share(eagle: nn.Module, flag: str, draft, target) -> bool:
  def share_target_lm_head(
      draft_model: nn.Module,
      target_lm_head: nn.Module | None,
@@ -196,7 +205,21 @@ index bea6da875d..8fe2b9b4d0 100644
      can_share: bool = True,
  ) -> nn.Module | None:
      """Install the target lm_head, or its quantized copy, on a drafter that
-@@ -171,4 +171,9 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
+@@ -70,7 +71,12 @@ def share_target_lm_head(
+         return None
+     head = target_lm_head
+     if quantization is not None:
+-        head = quantized_lm_head_copy(target_lm_head, quantization)
++        target_qm = getattr(target_lm_head, "quant_method", None)
++        target_cls = _LM_HEAD_METHODS.get(quantization)
++        if target_cls is not None and isinstance(target_qm, target_cls):
++            head = target_lm_head
++        else:
++            head = quantized_lm_head_copy(target_lm_head, quantization)
+     if draft_lm_head is not None:
+         del draft_model.lm_head
+     draft_model.lm_head = head
+@@ -171,4 +177,9 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
                  if hasattr(module, "topk_indices_buffer"):
                      module.topk_indices_buffer = target_buffer
  

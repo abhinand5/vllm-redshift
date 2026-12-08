@@ -1,10 +1,11 @@
 redshift patch: model/0201-qwen4-amd-gfx1201-exl3-ple-mtp-dflash2.patch
-cut from: ad1d7b4053..c2e73ba33c -- CMakeLists.txt setup.py csrc/qwen4_exp vllm/model_executor/models/config.py vllm/models/qwen4_exp
+cut from: ad1d7b4053..65c73845f1 -- CMakeLists.txt setup.py csrc/qwen4_exp vllm/model_executor/models/config.py vllm/models/qwen4_exp
 commits:
   7854829f13 Abhinand B: [Qwen4][RDNA4] Add native EXL3 MoE HIP kernels, mmap disk-offload PLE, MTP PP=1 sharing, and DFlash2 taps
   8d77c4f087 Abhinand B: [Qwen4][RDNA4] Add 16 KB LDS grouped-expert EXL3 verify kernels (M=3..32) and halve prefill scratch VRAM
   e42e908fe4 Abhinand B: [Qwen4][RDNA4] Add native Triton QAT NVFP4 KV cache (--kv-cache-dtype nvfp4) to AMD QSA
   c2e73ba33c Abhinand B: qwen4 rdna4: fused MoE block kernels + fp8_per_tensor draft lm_head + kv empty_cache
+  65c73845f1 Abhinand B: qwen4: v0.4.0 K=4 EXL3, BF16 WMMA prefill, RDNA4 QSA prefill, UVA host embed, VLLM_QWEN4_FP8_FAST toggle
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
 index 67876e58aa..c77b41170e 100644
@@ -32,10 +33,10 @@ index 67876e58aa..c77b41170e 100644
  # Must run after the last HIP `define_extension_target` so every extension
 diff --git a/csrc/qwen4_exp/exl3_moe_rdna4.cu b/csrc/qwen4_exp/exl3_moe_rdna4.cu
 new file mode 100644
-index 0000000000..9d148b3c35
+index 0000000000..d6a3b1c7d9
 --- /dev/null
 +++ b/csrc/qwen4_exp/exl3_moe_rdna4.cu
-@@ -0,0 +1,2032 @@
+@@ -0,0 +1,2631 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// Native RDNA4 (gfx1201) EXL3 QTIP (mul1 codebook, K in {5, 6}) Fused-MoE HIP kernels
 +// and zero-syscall mmap PLE host gather for vllm-redshift stacked
@@ -117,7 +118,12 @@ index 0000000000..9d148b3c35
 +    uint32_t hi0, hi1, hi2;
 +
 +    __device__ __forceinline__ explicit LaneDqMeta(int lane_id) {
-+        if constexpr (K_BITS == 5) {
++        if constexpr (K_BITS == 4) {
++            idx2 = static_cast<uint32_t>(lane_id);
++            idx1 = static_cast<uint32_t>((lane_id - 1) & 31);
++            idx0 = 0u;
++            sh   = 0u;
++        } else if constexpr (K_BITS == 5) {
 +            idx2 = static_cast<uint32_t>(((40 * lane_id + 1319) >> 5) - 40);
 +            idx1 = idx2 - 1u;
 +            idx0 = idx1 ? (idx1 - 1u) : 39u;
@@ -134,8 +140,8 @@ index 0000000000..9d148b3c35
 +    }
 +};
 +
-+// Coalesced wave32 tile load + register shuffle: loads 40 (K=5) or 48 (K=6) uint32s
-+// ONCE per wave (1.25-1.5 coalesced loads/lane instead of 3 overlapping loads/lane!).
++// Coalesced wave32 tile load + register shuffle: loads 32 (K=4), 40 (K=5), or 48 (K=6) uint32s
++// ONCE per wave (1.0-1.5 coalesced loads/lane instead of 3 overlapping loads/lane!).
 +template <int K_BITS>
 +__device__ __forceinline__ void dq_tile_mul1_coalesced(
 +    const uint32_t* __restrict__ tile_u32,
@@ -143,6 +149,26 @@ index 0000000000..9d148b3c35
 +    int lane,
 +    __half2& d0, __half2& d1, __half2& d2, __half2& d3
 +) {
++    if constexpr (K_BITS == 4) {
++        // K=4: TILE_U32=32 -> exact 1 uint32/lane, 1 warp shuffle, zero extra loads or bit-shift!
++        const uint32_t lo  = tile_u32[lane];
++        const uint32_t mid = __shfl(lo, (lane - 1) & 31, 32);
++        const uint32_t m0  = fshr_u32(lo, mid, 16);
++        const uint32_t w7 = lo & 0xffffu;
++        const uint32_t w6 = (lo >> 4) & 0xffffu;
++        const uint32_t w5 = (lo >> 8) & 0xffffu;
++        const uint32_t w4 = (lo >> 12) & 0xffffu;
++        const uint32_t w3 = m0 & 0xffffu;
++        const uint32_t w2 = (m0 >> 4) & 0xffffu;
++        const uint32_t w1 = (m0 >> 8) & 0xffffu;
++        const uint32_t w0 = (m0 >> 12) & 0xffffu;
++        d0 = decode_mul1_h2(w0, w1);
++        d1 = decode_mul1_h2(w2, w3);
++        d2 = decode_mul1_h2(w4, w5);
++        d3 = decode_mul1_h2(w6, w7);
++        return;
++    }
++
 +    constexpr int EXTRA = 8 * K_BITS - 32;  // 8 for K=5, 16 for K=6
 +    const uint32_t t_lo = tile_u32[lane];
 +    const uint32_t t_hi = (lane < EXTRA) ? tile_u32[32 + lane] : 0u;
@@ -196,6 +222,24 @@ index 0000000000..9d148b3c35
 +    const LaneDqMeta<K_BITS>& m,
 +    __half2& d0, __half2& d1, __half2& d2, __half2& d3
 +) {
++    if constexpr (K_BITS == 4) {
++        const uint32_t lo  = tile_u32[m.idx2];
++        const uint32_t mid = tile_u32[m.idx1];
++        const uint32_t m0  = fshr_u32(lo, mid, 16);
++        const uint32_t w7 = lo & 0xffffu;
++        const uint32_t w6 = (lo >> 4) & 0xffffu;
++        const uint32_t w5 = (lo >> 8) & 0xffffu;
++        const uint32_t w4 = (lo >> 12) & 0xffffu;
++        const uint32_t w3 = m0 & 0xffffu;
++        const uint32_t w2 = (m0 >> 4) & 0xffffu;
++        const uint32_t w1 = (m0 >> 8) & 0xffffu;
++        const uint32_t w0 = (m0 >> 12) & 0xffffu;
++        d0 = decode_mul1_h2(w0, w1);
++        d1 = decode_mul1_h2(w2, w3);
++        d2 = decode_mul1_h2(w4, w5);
++        d3 = decode_mul1_h2(w6, w7);
++        return;
++    }
 +    const uint32_t u0 = tile_u32[m.idx0];
 +    const uint32_t u1 = tile_u32[m.idx1];
 +    const uint32_t u2 = tile_u32[m.idx2];
@@ -1131,7 +1175,7 @@ index 0000000000..9d148b3c35
 +        const int nt = nb * 8 + warp;
 +        const uint32_t* tile_ptr = e_trellis + ((size_t)kt * (size_t)n_tiles + (size_t)nt) * (size_t)TILE_U32;
 +        __half2 d0, d1, d2, d3;
-+        dq_tile_mul1<K_BITS>(tile_ptr, dq_meta, d0, d1, d2, d3);
++        dq_tile_mul1_coalesced<K_BITS>(tile_ptr, dq_meta, lane, d0, d1, d2, d3);
 +
 +        const int r_base = jt * 16 + r0_off;
 +        const int c_base = warp * 16;
@@ -1249,7 +1293,15 @@ index 0000000000..9d148b3c35
 +    dim3 block(256);
 +    dim3 grid_gu(N / 128, 2 * SPLIT_K, M * topk);
 +    size_t smem_gu = static_cast<size_t>(K / SPLIT_K) * sizeof(__half) + 128 * sizeof(float);
-+    if (k_bits_gu == 5) {
++    if (k_bits_gu == 4) {
++        hipLaunchKernelGGL(
++            (exl3_moe_gate_up_decode_kernel<4, SPLIT_K>), grid_gu, block, smem_gu, stream,
++            x_ptr, topk_ids_ptr,
++            gate_trellis_ptr, gate_suh_ptr, gate_svh_ptr,
++            up_trellis_ptr, up_suh_ptr, up_svh_ptr,
++            gate_up_buf_ptr, K, N, topk
++        );
++    } else if (k_bits_gu == 5) {
 +        hipLaunchKernelGGL(
 +            (exl3_moe_gate_up_decode_kernel<5, SPLIT_K>), grid_gu, block, smem_gu, stream,
 +            x_ptr, topk_ids_ptr,
@@ -1269,7 +1321,14 @@ index 0000000000..9d148b3c35
 +
 +    dim3 grid_dn(K / 128, topk, M);
 +    size_t smem_dn = static_cast<size_t>(N) * sizeof(__half) + 128 * sizeof(float);
-+    if (k_bits_dn == 5) {
++    if (k_bits_dn == 4) {
++        hipLaunchKernelGGL(
++            (exl3_moe_swiglu_down_decode_kernel<4, SPLIT_K>), grid_dn, block, smem_dn, stream,
++            gate_up_buf_ptr, topk_ids_ptr, topk_weights_ptr,
++            down_trellis_ptr, down_suh_ptr, down_svh_ptr,
++            slot_out_buf_ptr, N, K, topk
++        );
++    } else if (k_bits_dn == 5) {
 +        hipLaunchKernelGGL(
 +            (exl3_moe_swiglu_down_decode_kernel<5, SPLIT_K>), grid_dn, block, smem_dn, stream,
 +            gate_up_buf_ptr, topk_ids_ptr, topk_weights_ptr,
@@ -1316,7 +1375,15 @@ index 0000000000..9d148b3c35
 +        static_cast<size_t>(4) * static_cast<size_t>(K) * sizeof(__half),
 +        static_cast<size_t>(4) * 128 * sizeof(float)
 +    );
-+    if (k_bits_gu == 5) {
++    if (k_bits_gu == 4) {
++        hipLaunchKernelGGL(
++            (exl3_moe_gate_up_grouped_kernel<4>), grid_gu, block, smem_gu, stream,
++            x_ptr, grp_expert, grp_cnt, grp_mts,
++            gate_trellis_ptr, gate_suh_ptr, gate_svh_ptr,
++            up_trellis_ptr, up_suh_ptr, up_svh_ptr,
++            gate_up_buf_ptr, K, N, topk
++        );
++    } else if (k_bits_gu == 5) {
 +        hipLaunchKernelGGL(
 +            (exl3_moe_gate_up_grouped_kernel<5>), grid_gu, block, smem_gu, stream,
 +            x_ptr, grp_expert, grp_cnt, grp_mts,
@@ -1339,7 +1406,14 @@ index 0000000000..9d148b3c35
 +        static_cast<size_t>(4) * static_cast<size_t>(N) * sizeof(__half),
 +        static_cast<size_t>(4) * 128 * sizeof(float)
 +    );
-+    if (k_bits_dn == 5) {
++    if (k_bits_dn == 4) {
++        hipLaunchKernelGGL(
++            (exl3_moe_swiglu_down_grouped_kernel<4>), grid_dn, block, smem_dn, stream,
++            gate_up_buf_ptr, grp_expert, grp_cnt, grp_mts, topk_weights_ptr,
++            down_trellis_ptr, down_suh_ptr, down_svh_ptr,
++            slot_out_buf_ptr, N, K
++        );
++    } else if (k_bits_dn == 5) {
 +        hipLaunchKernelGGL(
 +            (exl3_moe_swiglu_down_grouped_kernel<5>), grid_dn, block, smem_dn, stream,
 +            gate_up_buf_ptr, grp_expert, grp_cnt, grp_mts, topk_weights_ptr,
@@ -1386,8 +1460,8 @@ index 0000000000..9d148b3c35
 +    const int k_bits_dn = static_cast<int>(down_trellis.size(3)) / 16;
 +
 +    TORCH_CHECK(K % 128 == 0 && N % 128 == 0, "K and N must be multiples of 128");
-+    TORCH_CHECK(k_bits_gu == 5 || k_bits_gu == 6, "gate/up K_bits must be 5 or 6");
-+    TORCH_CHECK(k_bits_dn == 5 || k_bits_dn == 6, "down K_bits must be 5 or 6");
++    TORCH_CHECK(k_bits_gu == 4 || k_bits_gu == 5 || k_bits_gu == 6, "gate/up K_bits must be 4, 5, or 6");
++    TORCH_CHECK(k_bits_dn == 4 || k_bits_dn == 5 || k_bits_dn == 6, "down K_bits must be 4, 5, or 6");
 +    TORCH_CHECK(gate_trellis.size(3) == up_trellis.size(3), "gate and up K_bits must match");
 +
 +    if (M == 0) return;
@@ -1460,7 +1534,18 @@ index 0000000000..9d148b3c35
 +    dim3 grid(N / 128, K / 128, B);
 +    dim3 block(256);
 +    const size_t stride = static_cast<size_t>(K) * static_cast<size_t>(N);
-+    if (k_bits == 5) {
++    TORCH_CHECK(k_bits == 4 || k_bits == 5 || k_bits == 6, "reconstruct K_bits must be 4, 5, or 6");
++    if (k_bits == 4) {
++        hipLaunchKernelGGL(
++            (exl3_reconstruct_had_batch_bf16_kernel<4, false>), grid, block, 0, stream,
++            reinterpret_cast<const uint16_t*>(trellis.data_ptr()),
++            reinterpret_cast<const __half*>(suh.data_ptr()),
++            reinterpret_cast<const __half*>(svh.data_ptr()),
++            expert_ids.data_ptr<int64_t>(),
++            reinterpret_cast<__hip_bfloat16*>(out_w.data_ptr()),
++            K, N, stride, 0
++        );
++    } else if (k_bits == 5) {
 +        hipLaunchKernelGGL(
 +            (exl3_reconstruct_had_batch_bf16_kernel<5, false>), grid, block, 0, stream,
 +            reinterpret_cast<const uint16_t*>(trellis.data_ptr()),
@@ -1503,7 +1588,18 @@ index 0000000000..9d148b3c35
 +
 +    dim3 grid(N / 128, K / 128, B);
 +    dim3 block(256);
-+    if (k_bits == 5) {
++    TORCH_CHECK(k_bits == 4 || k_bits == 5 || k_bits == 6, "reconstruct_nk K_bits must be 4, 5, or 6");
++    if (k_bits == 4) {
++        hipLaunchKernelGGL(
++            (exl3_reconstruct_had_batch_bf16_kernel<4, true>), grid, block, 0, stream,
++            reinterpret_cast<const uint16_t*>(trellis.data_ptr()),
++            reinterpret_cast<const __half*>(suh.data_ptr()),
++            reinterpret_cast<const __half*>(svh.data_ptr()),
++            expert_ids.data_ptr<int64_t>(),
++            reinterpret_cast<__hip_bfloat16*>(out_w_nk.data_ptr()),
++            K, N, stride, static_cast<size_t>(n_offset)
++        );
++    } else if (k_bits == 5) {
 +        hipLaunchKernelGGL(
 +            (exl3_reconstruct_had_batch_bf16_kernel<5, true>), grid, block, 0, stream,
 +            reinterpret_cast<const uint16_t*>(trellis.data_ptr()),
@@ -2029,6 +2125,500 @@ index 0000000000..9d148b3c35
 +    }
 +}
 +
++// ---------------------------------------------------------------------------
++// Kernel 6: Fused EXL3-to-BF16-WMMA Prefill MoE (RDNA4 gfx1201, K in {4, 5, 6})
++//   Eliminates the 1.61 GB/layer BF16 weight reconstruction write+read roundtrip
++//   and 128 MiB weight scratch buffer by:
++//     1) Pre-Hadamard transforming routed activations once: X' = H128(X * suh) in BF16
++//     2) Streaming 16x16 EXL3 trellis tiles directly into registers -> warp-local
++//        LDS transpose -> gfx1201 v_wmma_f32_16x16x16_bf16_w32_gfx12
++//        over M_TILE=128 routed tokens per expert (exact BF16 exponent range, zero FP16 overflow!)
++//     3) Fusing output H128 * svh (+ topk weight scatter for down_proj)
++// ---------------------------------------------------------------------------
++static constexpr int WMMA_M_TILE = 128;
++
++// Build (expert, s_start, m_cnt) tile descriptors completely on GPU (zero host sync!)
++__global__ __launch_bounds__(256)
++void exl3_build_prefill_tiles_kernel(
++    const int64_t* __restrict__ sorted_e,  // [S] sorted expert ids in [0, E)
++    int32_t* __restrict__ tile_meta,       // [max_tiles * 3]: (e, s_start, m_cnt)
++    int32_t* __restrict__ num_tiles_out,   // [1]
++    int S,
++    int E
++) {
++    const int tid = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++
++    __shared__ int sh_cnt[256];
++    __shared__ int sh_start[256];
++    __shared__ int sh_warp_tot[8];
++
++    sh_cnt[tid] = 0;
++    __syncthreads();
++
++    for (int i = tid; i < S; i += 256) {
++        const int e = static_cast<int>(sorted_e[i]);
++        atomicAdd(&sh_cnt[e], 1);
++    }
++    __syncthreads();
++
++    // Exclusive prefix sum of counts -> sh_start[e]
++    const int c = (tid < E) ? sh_cnt[tid] : 0;
++    int cs = c;
++    #pragma unroll
++    for (int d = 1; d < 32; d <<= 1) {
++        const int p = __shfl_up(cs, d, 32);
++        if (lane >= d) cs += p;
++    }
++    if (lane == 31) sh_warp_tot[warp] = cs;
++    __syncthreads();
++    if (warp == 0) {
++        int wt = (lane < 8) ? sh_warp_tot[lane] : 0;
++        #pragma unroll
++        for (int d = 1; d < 8; d <<= 1) {
++            const int p = __shfl_up(wt, d, 32);
++            if (lane >= d) wt += p;
++        }
++        if (lane < 8) sh_warp_tot[lane] = wt;
++    }
++    __syncthreads();
++    const int c_exc = ((warp == 0) ? 0 : sh_warp_tot[warp - 1]) + cs - c;
++    if (tid < E) sh_start[tid] = c_exc;
++    __syncthreads();
++
++    // Exclusive prefix sum of ceil(cnt / WMMA_M_TILE) -> sh_tile_off[e]
++    const int nt = (c > 0) ? ((c + WMMA_M_TILE - 1) / WMMA_M_TILE) : 0;
++    int ts = nt;
++    #pragma unroll
++    for (int d = 1; d < 32; d <<= 1) {
++        const int p = __shfl_up(ts, d, 32);
++        if (lane >= d) ts += p;
++    }
++    if (lane == 31) sh_warp_tot[warp] = ts;
++    __syncthreads();
++    if (warp == 0) {
++        int wt = (lane < 8) ? sh_warp_tot[lane] : 0;
++        #pragma unroll
++        for (int d = 1; d < 8; d <<= 1) {
++            const int p = __shfl_up(wt, d, 32);
++            if (lane >= d) wt += p;
++        }
++        if (lane < 8) sh_warp_tot[lane] = wt;
++    }
++    __syncthreads();
++    const int t_exc = ((warp == 0) ? 0 : sh_warp_tot[warp - 1]) + ts - nt;
++    if (tid == 0) {
++        num_tiles_out[0] = sh_warp_tot[7];
++    }
++    if (tid < E && nt > 0) {
++        const int base_s = sh_start[tid];
++        for (int j = 0; j < nt; ++j) {
++            const int ti = t_exc + j;
++            const int rem = c - j * WMMA_M_TILE;
++            tile_meta[ti * 3 + 0] = tid;
++            tile_meta[ti * 3 + 1] = base_s + j * WMMA_M_TILE;
++            tile_meta[ti * 3 + 2] = (rem > WMMA_M_TILE) ? WMMA_M_TILE : rem;
++        }
++    }
++}
++
++// Pre-Hadamard activations for routed slots: X_had[s, k] = H128(x[sorted_t[s], k] * suh[sorted_e[s], k])
++__global__ __launch_bounds__(256)
++void exl3_prefill_pre_had_kernel(
++    const __hip_bfloat16* __restrict__ x,        // [M, K]
++    const int64_t* __restrict__ sorted_t,        // [S]
++    const int64_t* __restrict__ sorted_e,        // [S]
++    const __half* __restrict__ suh,              // [E, K]
++    __hip_bfloat16* __restrict__ x_had,          // [S, K] bf16
++    int K
++) {
++    const int s = blockIdx.x;
++    const int tid = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    const int64_t t = sorted_t[s];
++    const int64_t e = sorted_e[s];
++    const __hip_bfloat16* x_row = x + (size_t)t * (size_t)K;
++    const __half* su_row = suh + (size_t)e * (size_t)K;
++    __hip_bfloat16* out_row = x_had + (size_t)s * (size_t)K;
++
++    const int n_segs = K >> 7;
++    for (int ks = warp; ks < n_segs; ks += 8) {
++        const int base = ks * 128 + lane * 4;
++        float v0 = __bfloat162float(x_row[base + 0]) * __half2float(su_row[base + 0]);
++        float v1 = __bfloat162float(x_row[base + 1]) * __half2float(su_row[base + 1]);
++        float v2 = __bfloat162float(x_row[base + 2]) * __half2float(su_row[base + 2]);
++        float v3 = __bfloat162float(x_row[base + 3]) * __half2float(su_row[base + 3]);
++        had128_wave32_f4(v0, v1, v2, v3, lane);
++        __hip_bfloat16 o4[4] = {
++            __float2bfloat16(v0), __float2bfloat16(v1),
++            __float2bfloat16(v2), __float2bfloat16(v3)
++        };
++        *reinterpret_cast<uint2*>(&out_row[base]) = *reinterpret_cast<const uint2*>(o4);
++    }
++}
++
++// Fused SwiGLU + Pre-Hadamard for down_proj: act_had[s, n] = H128(SiLU(g[s, n]) * u[s, n] * down_suh[e, n])
++__global__ __launch_bounds__(128)
++void exl3_prefill_swiglu_pre_had_kernel(
++    const __hip_bfloat16* __restrict__ gate_out, // [S, N]
++    const __hip_bfloat16* __restrict__ up_out,   // [S, N]
++    const int64_t* __restrict__ sorted_e,        // [S]
++    const __half* __restrict__ down_suh,         // [E, N]
++    __hip_bfloat16* __restrict__ act_had,        // [S, N] bf16
++    int N
++) {
++    const int s = blockIdx.x;
++    const int tid = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    const int64_t e = sorted_e[s];
++    const __hip_bfloat16* g_row = gate_out + (size_t)s * (size_t)N;
++    const __hip_bfloat16* u_row = up_out + (size_t)s * (size_t)N;
++    const __half* su_row = down_suh + (size_t)e * (size_t)N;
++    __hip_bfloat16* out_row = act_had + (size_t)s * (size_t)N;
++
++    const int n_segs = N >> 7;
++    for (int ks = warp; ks < n_segs; ks += 4) {
++        const int base = ks * 128 + lane * 4;
++        float v0 = silu_f(__bfloat162float(g_row[base + 0])) * __bfloat162float(u_row[base + 0]) * __half2float(su_row[base + 0]);
++        float v1 = silu_f(__bfloat162float(g_row[base + 1])) * __bfloat162float(u_row[base + 1]) * __half2float(su_row[base + 1]);
++        float v2 = silu_f(__bfloat162float(g_row[base + 2])) * __bfloat162float(u_row[base + 2]) * __half2float(su_row[base + 2]);
++        float v3 = silu_f(__bfloat162float(g_row[base + 3])) * __bfloat162float(u_row[base + 3]) * __half2float(su_row[base + 3]);
++        had128_wave32_f4(v0, v1, v2, v3, lane);
++        __hip_bfloat16 o4[4] = {
++            __float2bfloat16(v0), __float2bfloat16(v1),
++            __float2bfloat16(v2), __float2bfloat16(v3)
++        };
++        *reinterpret_cast<uint2*>(&out_row[base]) = *reinterpret_cast<const uint2*>(o4);
++    }
++}
++
++__device__ __forceinline__ __hip_bfloat162 half2_to_bf162(__half2 h) {
++    float2 f = __half22float2(h);
++    return __hip_bfloat162{__float2bfloat16(f.x), __float2bfloat16(f.y)};
++}
++
++// Fused EXL3-to-BF16-WMMA Grouped GEMM + Post-Hadamard * svh (+ optional weighted scatter to slot_out)
++//   OUT_MODE == 0: writes BF16 sequentially to out_bf16[s, n] (for gate / up)
++//   OUT_MODE == 1: multiplies by sorted_w[s] and scatters FP32 to out_f32[order[s], n] (for down)
++template <int K_BITS, int OUT_MODE>
++__global__ __launch_bounds__(256)
++void exl3_wmma_prefill_gemm_kernel(
++    const __hip_bfloat16* __restrict__ x_had, // [S, K] bf16
++    const uint16_t* __restrict__ trellis,   // [E, K/16, N/16, 16*K_BITS]
++    const __half* __restrict__ svh,         // [E, N]
++    const int32_t* __restrict__ tile_meta,  // [num_tiles, 3]
++    const int32_t* __restrict__ num_tiles_p,// [1]
++    const float* __restrict__ sorted_w,     // [S] (used when OUT_MODE == 1)
++    const int64_t* __restrict__ order,      // [S] (used when OUT_MODE == 1)
++    __hip_bfloat16* __restrict__ out_bf16,  // [S, N] (used when OUT_MODE == 0)
++    float* __restrict__ out_f32,            // [S, N] (used when OUT_MODE == 1)
++    int K,
++    int N
++) {
++#if defined(__HIP_DEVICE_COMPILE__)
++    const int tile_idx = blockIdx.y;
++    if (tile_idx >= num_tiles_p[0]) return;
++
++    constexpr int TILE_U32 = 8 * K_BITS;
++    const int seg = blockIdx.x;  // 0 .. N/128 - 1
++    const int tid = threadIdx.x;
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    const int l16 = lane & 15;
++    const int hw = lane >> 4;
++
++    const int e      = tile_meta[tile_idx * 3 + 0];
++    const int s_base = tile_meta[tile_idx * 3 + 1];
++    const int m_cnt  = tile_meta[tile_idx * 3 + 2];
++
++    const int k_tiles = K >> 4;
++    const int n_tiles = N >> 4;
++    const int n_tile  = seg * 8 + warp;
++    const size_t expert_u32_stride = (size_t)k_tiles * (size_t)n_tiles * (size_t)TILE_U32;
++    const size_t k_tile_u32_stride = (size_t)n_tiles * (size_t)TILE_U32;
++    const uint32_t* tile_ptr = reinterpret_cast<const uint32_t*>(trellis)
++        + (size_t)e * expert_u32_stride + (size_t)n_tile * (size_t)TILE_U32;
++    const __half* e_svh = svh + (size_t)e * (size_t)N + seg * 128;
++
++    // 16 KB sh_A[128][64] bf16 + 6 KB padded sh_B[8][16][24] bf16 = 22 KB LDS
++    __shared__ __align__(16) uint8_t smem_raw[16384];
++    __shared__ __align__(16) __hip_bfloat16 sh_B[8][16][24];
++    __hip_bfloat16 (*sh_A)[64] = reinterpret_cast<__hip_bfloat16 (*)[64]>(smem_raw);
++
++    using bf16_8 = __bf16 __attribute__((ext_vector_type(8)));
++    using float8 = float __attribute__((ext_vector_type(8)));
++
++    float8 acc0 = {0,0,0,0,0,0,0,0};
++    float8 acc1 = {0,0,0,0,0,0,0,0};
++    float8 acc2 = {0,0,0,0,0,0,0,0};
++    float8 acc3 = {0,0,0,0,0,0,0,0};
++    float8 acc4 = {0,0,0,0,0,0,0,0};
++    float8 acc5 = {0,0,0,0,0,0,0,0};
++    float8 acc6 = {0,0,0,0,0,0,0,0};
++    float8 acc7 = {0,0,0,0,0,0,0,0};
++
++    const LaneDqMeta<K_BITS> dq_meta(lane);
++    const int r0_off = (lane & 3) << 1;
++    const int col0 = ((lane >> 3) << 1) + ((lane >> 2) & 1);
++    const int col1 = col0 + 8;
++    const int k_blocks = K >> 6;  // K / 64
++
++    for (int kb = 0; kb < k_blocks; ++kb) {
++        const int k0 = kb << 6;
++        // Cooperative load X_had[s_base .. s_base+m_cnt, k0 .. k0+64] -> sh_A[128][64]
++        const int active_u4 = ((m_cnt + 15) & ~15) << 3;
++        for (int u4_idx = tid; u4_idx < active_u4; u4_idx += 256) {
++            const int rm = u4_idx >> 3;          // 0..127
++            const int rc = (u4_idx & 7) << 3;    // 0,8,16,..,56
++            uint4 v = make_uint4(0u, 0u, 0u, 0u);
++            if (rm < m_cnt) {
++                v = *reinterpret_cast<const uint4*>(x_had + (size_t)(s_base + rm) * (size_t)K + k0 + rc);
++            }
++            *reinterpret_cast<uint4*>(&sh_A[rm][rc]) = v;
++        }
++        __syncthreads();
++
++        #pragma unroll
++        for (int sk = 0; sk < 4; ++sk) {
++            __half2 d0, d1, d2, d3;
++            dq_tile_mul1_coalesced<K_BITS>(tile_ptr, dq_meta, lane, d0, d1, d2, d3);
++            tile_ptr += k_tile_u32_stride;
++
++            // Warp-local 4-write + 1-read LDS transpose into gfx12 BF16 WMMA B[n=l16, k=hw*8..hw*8+7]
++            *reinterpret_cast<__hip_bfloat162*>(&sh_B[warp][col0][r0_off + 0]) = half2_to_bf162(d0);
++            *reinterpret_cast<__hip_bfloat162*>(&sh_B[warp][col0][r0_off + 8]) = half2_to_bf162(d1);
++            *reinterpret_cast<__hip_bfloat162*>(&sh_B[warp][col1][r0_off + 0]) = half2_to_bf162(d2);
++            *reinterpret_cast<__hip_bfloat162*>(&sh_B[warp][col1][r0_off + 8]) = half2_to_bf162(d3);
++            __builtin_amdgcn_wave_barrier();
++            const bf16_8 b_frag = *reinterpret_cast<const bf16_8*>(&sh_B[warp][l16][hw << 3]);
++
++            const int a_col = (sk << 4) + (hw << 3);
++            const bf16_8 a0 = *reinterpret_cast<const bf16_8*>(&sh_A[0 + l16][a_col]);
++            acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a0, b_frag, acc0);
++            if (m_cnt > 16) {
++                const bf16_8 a1 = *reinterpret_cast<const bf16_8*>(&sh_A[16 + l16][a_col]);
++                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a1, b_frag, acc1);
++            }
++            if (m_cnt > 32) {
++                const bf16_8 a2 = *reinterpret_cast<const bf16_8*>(&sh_A[32 + l16][a_col]);
++                acc2 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a2, b_frag, acc2);
++            }
++            if (m_cnt > 48) {
++                const bf16_8 a3 = *reinterpret_cast<const bf16_8*>(&sh_A[48 + l16][a_col]);
++                acc3 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a3, b_frag, acc3);
++            }
++            if (m_cnt > 64) {
++                const bf16_8 a4 = *reinterpret_cast<const bf16_8*>(&sh_A[64 + l16][a_col]);
++                acc4 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a4, b_frag, acc4);
++            }
++            if (m_cnt > 80) {
++                const bf16_8 a5 = *reinterpret_cast<const bf16_8*>(&sh_A[80 + l16][a_col]);
++                acc5 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a5, b_frag, acc5);
++            }
++            if (m_cnt > 96) {
++                const bf16_8 a6 = *reinterpret_cast<const bf16_8*>(&sh_A[96 + l16][a_col]);
++                acc6 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a6, b_frag, acc6);
++            }
++            if (m_cnt > 112) {
++                const bf16_8 a7 = *reinterpret_cast<const bf16_8*>(&sh_A[112 + l16][a_col]);
++                acc7 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a7, b_frag, acc7);
++            }
++        }
++        __syncthreads();
++    }
++
++    // Epilogue: 16 rows at a time in 8 KB sh_out[16][128] -> H128 * svh -> global store!
++    float (*sh_out)[128] = reinterpret_cast<float (*)[128]>(smem_raw);
++    const float sv0 = __half2float(e_svh[lane * 4 + 0]);
++    const float sv1 = __half2float(e_svh[lane * 4 + 1]);
++    const float sv2 = __half2float(e_svh[lane * 4 + 2]);
++    const float sv3 = __half2float(e_svh[lane * 4 + 3]);
++
++    const int n_col = warp * 16 + l16;
++    const int m_row_base = hw * 8;
++
++    auto emit_chunk = [&](int mt, const float8& acc) {
++        const int r_off = mt * 16;
++        if (r_off >= m_cnt) return;
++        #pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            sh_out[m_row_base + i][n_col] = acc[i];
++        }
++        __syncthreads();
++
++        // 8 warps handle 16 rows (2 rows per warp) in parallel!
++        #pragma unroll
++        for (int ri = 0; ri < 2; ++ri) {
++            const int r = warp * 2 + ri;
++            if (r_off + r < m_cnt) {
++                const int base = lane * 4;
++                float v0 = sh_out[r][base + 0];
++                float v1 = sh_out[r][base + 1];
++                float v2 = sh_out[r][base + 2];
++                float v3 = sh_out[r][base + 3];
++                had128_wave32_f4(v0, v1, v2, v3, lane);
++                const int s = s_base + r_off + r;
++                if constexpr (OUT_MODE == 0) {
++                    __hip_bfloat16 o4[4] = {
++                        __float2bfloat16(v0 * sv0), __float2bfloat16(v1 * sv1),
++                        __float2bfloat16(v2 * sv2), __float2bfloat16(v3 * sv3)
++                    };
++                    __hip_bfloat16* dst = out_bf16 + (size_t)s * (size_t)N + seg * 128 + base;
++                    *reinterpret_cast<uint2*>(dst) = *reinterpret_cast<const uint2*>(o4);
++                } else {
++                    const float rw = sorted_w[s];
++                    const int64_t o_slot = order[s];
++                    float* dst = out_f32 + (size_t)o_slot * (size_t)N + seg * 128 + base;
++                    float4 f4 = make_float4(v0 * sv0 * rw, v1 * sv1 * rw, v2 * sv2 * rw, v3 * sv3 * rw);
++                    *reinterpret_cast<float4*>(dst) = f4;
++                }
++            }
++        }
++        __syncthreads();
++    };
++
++    emit_chunk(0, acc0);
++    emit_chunk(1, acc1);
++    emit_chunk(2, acc2);
++    emit_chunk(3, acc3);
++    emit_chunk(4, acc4);
++    emit_chunk(5, acc5);
++    emit_chunk(6, acc6);
++    emit_chunk(7, acc7);
++#endif
++}
++
++template <int OUT_MODE>
++static void launch_wmma_gemm(
++    hipStream_t stream,
++    int k_bits, int N, int K, int max_tiles,
++    const __hip_bfloat16* x_had, const uint16_t* trellis, const __half* svh,
++    const int32_t* tile_meta, const int32_t* num_tiles_p,
++    const float* sorted_w, const int64_t* order,
++    __hip_bfloat16* out_bf16, float* out_f32
++) {
++    dim3 grid(N / 128, max_tiles);
++    dim3 block(256);
++    if (k_bits == 4) {
++        hipLaunchKernelGGL((exl3_wmma_prefill_gemm_kernel<4, OUT_MODE>), grid, block, 0, stream,
++            x_had, trellis, svh, tile_meta, num_tiles_p, sorted_w, order, out_bf16, out_f32, K, N);
++    } else if (k_bits == 5) {
++        hipLaunchKernelGGL((exl3_wmma_prefill_gemm_kernel<5, OUT_MODE>), grid, block, 0, stream,
++            x_had, trellis, svh, tile_meta, num_tiles_p, sorted_w, order, out_bf16, out_f32, K, N);
++    } else {
++        hipLaunchKernelGGL((exl3_wmma_prefill_gemm_kernel<6, OUT_MODE>), grid, block, 0, stream,
++            x_had, trellis, svh, tile_meta, num_tiles_p, sorted_w, order, out_bf16, out_f32, K, N);
++    }
++}
++
++void moe_forward_prefill_wmma(
++    torch::Tensor x,              // [M, K] bf16
++    torch::Tensor sorted_t,       // [S] int64
++    torch::Tensor sorted_e,       // [S] int64 (sorted ascending)
++    torch::Tensor sorted_w,       // [S] float32
++    torch::Tensor order,          // [S] int64
++    torch::Tensor gate_trellis,   // [E, K/16, N/16, 16*K_g] int16
++    torch::Tensor gate_suh,       // [E, K] fp16
++    torch::Tensor gate_svh,       // [E, N] fp16
++    torch::Tensor up_trellis,     // [E, K/16, N/16, 16*K_u] int16
++    torch::Tensor up_suh,         // [E, K] fp16
++    torch::Tensor up_svh,         // [E, N] fp16
++    torch::Tensor down_trellis,   // [E, N/16, K/16, 16*K_d] int16
++    torch::Tensor down_suh,       // [E, N] fp16
++    torch::Tensor down_svh,       // [E, K] fp16
++    torch::Tensor x_had_buf,      // [>= S*K] fp16 scratch
++    torch::Tensor gu_buf,         // [>= 2*S*N] bf16 scratch (gate + up)
++    torch::Tensor slot_out_buf,   // [S, K] float32 scratch
++    torch::Tensor tile_meta_buf,  // [>= max_tiles*3 + 1] int32 scratch
++    torch::Tensor out             // [M, K] bf16
++) {
++    const c10::DeviceGuard device_guard(x.device());
++    hipStream_t stream = c10::hip::getCurrentHIPStream().stream();
++
++    const int M = static_cast<int>(x.size(0));
++    const int K = static_cast<int>(x.size(1));
++    const int S = static_cast<int>(sorted_e.size(0));
++    const int E = static_cast<int>(gate_trellis.size(0));
++    const int N = static_cast<int>(gate_svh.size(1));
++    const int topk = S / M;
++    const int k_bits_g = static_cast<int>(gate_trellis.size(3)) / 16;
++    const int k_bits_u = static_cast<int>(up_trellis.size(3)) / 16;
++    const int k_bits_d = static_cast<int>(down_trellis.size(3)) / 16;
++
++    TORCH_CHECK(K % 128 == 0 && N % 128 == 0 && E <= 256,
++                "moe_forward_prefill_wmma requires K%128==0, N%128==0, E<=256");
++    TORCH_CHECK(k_bits_g >= 4 && k_bits_g <= 6 && k_bits_u >= 4 && k_bits_u <= 6 && k_bits_d >= 4 && k_bits_d <= 6,
++                "moe_forward_prefill_wmma supports K_bits in {4, 5, 6}");
++    if (M == 0 || S == 0) return;
++
++    const int max_tiles = std::min(S, E + (S + WMMA_M_TILE - 1) / WMMA_M_TILE);
++    int32_t* tile_meta = tile_meta_buf.data_ptr<int32_t>();
++    int32_t* num_tiles_p = tile_meta + max_tiles * 3;
++
++    // 1. Build expert M-tile schedule completely on GPU (zero host sync!)
++    hipLaunchKernelGGL(
++        exl3_build_prefill_tiles_kernel, dim3(1), dim3(256), 0, stream,
++        sorted_e.data_ptr<int64_t>(), tile_meta, num_tiles_p, S, E
++    );
++
++    auto* x_ptr   = reinterpret_cast<const __hip_bfloat16*>(x.data_ptr());
++    auto* st_ptr  = sorted_t.data_ptr<int64_t>();
++    auto* se_ptr  = sorted_e.data_ptr<int64_t>();
++    auto* sw_ptr  = sorted_w.data_ptr<float>();
++    auto* ord_ptr = order.data_ptr<int64_t>();
++    auto* xh_ptr  = reinterpret_cast<__hip_bfloat16*>(x_had_buf.data_ptr());
++    auto* g_out   = reinterpret_cast<__hip_bfloat16*>(gu_buf.data_ptr());
++    auto* u_out   = g_out + (size_t)S * (size_t)N;
++    auto* sl_ptr  = slot_out_buf.data_ptr<float>();
++
++    // 2. Gate projection: pre-Had -> fused EXL3 WMMA + post-Had * svh
++    hipLaunchKernelGGL(
++        exl3_prefill_pre_had_kernel, dim3(S), dim3(256), 0, stream,
++        x_ptr, st_ptr, se_ptr, reinterpret_cast<const __half*>(gate_suh.data_ptr()), xh_ptr, K
++    );
++    launch_wmma_gemm<0>(
++        stream, k_bits_g, N, K, max_tiles, xh_ptr,
++        reinterpret_cast<const uint16_t*>(gate_trellis.data_ptr()),
++        reinterpret_cast<const __half*>(gate_svh.data_ptr()),
++        tile_meta, num_tiles_p, nullptr, nullptr, g_out, nullptr
++    );
++
++    // 3. Up projection (reusing xh_ptr!): pre-Had -> fused EXL3 WMMA + post-Had * svh
++    hipLaunchKernelGGL(
++        exl3_prefill_pre_had_kernel, dim3(S), dim3(256), 0, stream,
++        x_ptr, st_ptr, se_ptr, reinterpret_cast<const __half*>(up_suh.data_ptr()), xh_ptr, K
++    );
++    launch_wmma_gemm<0>(
++        stream, k_bits_u, N, K, max_tiles, xh_ptr,
++        reinterpret_cast<const uint16_t*>(up_trellis.data_ptr()),
++        reinterpret_cast<const __half*>(up_svh.data_ptr()),
++        tile_meta, num_tiles_p, nullptr, nullptr, u_out, nullptr
++    );
++
++    // 4. Fused SwiGLU + down pre-Had (reusing xh_ptr!) -> Down WMMA + weighted scatter
++    hipLaunchKernelGGL(
++        exl3_prefill_swiglu_pre_had_kernel, dim3(S), dim3(128), 0, stream,
++        g_out, u_out, se_ptr, reinterpret_cast<const __half*>(down_suh.data_ptr()), xh_ptr, N
++    );
++    launch_wmma_gemm<1>(
++        stream, k_bits_d, K, N, max_tiles, xh_ptr,
++        reinterpret_cast<const uint16_t*>(down_trellis.data_ptr()),
++        reinterpret_cast<const __half*>(down_svh.data_ptr()),
++        tile_meta, num_tiles_p, sw_ptr, ord_ptr, nullptr, sl_ptr
++    );
++
++    // 5. Deterministic fixed-order topk reduction -> BF16 [M, K]
++    const int total = M * K;
++    const int rblocks = (total + 255) / 256;
++    hipLaunchKernelGGL(
++        moe_reduce_topk_bf16_kernel, dim3(rblocks), dim3(256), 0, stream,
++        sl_ptr, reinterpret_cast<__hip_bfloat16*>(out.data_ptr()), M, topk, K
++    );
++}
++
 +}  // namespace redshift_exl3
 +
 +TORCH_LIBRARY_EXPAND(_qwen4_exl3_rdna4, ops) {
@@ -2060,6 +2650,16 @@ index 0000000000..9d148b3c35
 +        "reconstruct_experts_nk_bf16(Tensor trellis, Tensor suh, Tensor svh, "
 +        "Tensor expert_ids, Tensor! out_w_nk, int n_offset) -> ()");
 +    ops.impl("reconstruct_experts_nk_bf16", torch::kCUDA, &redshift_exl3::reconstruct_experts_nk_bf16);
++
++    ops.def(
++        "moe_forward_prefill_wmma(Tensor x, Tensor sorted_t, Tensor sorted_e, "
++        "Tensor sorted_w, Tensor order, "
++        "Tensor gate_trellis, Tensor gate_suh, Tensor gate_svh, "
++        "Tensor up_trellis, Tensor up_suh, Tensor up_svh, "
++        "Tensor down_trellis, Tensor down_suh, Tensor down_svh, "
++        "Tensor! x_had_buf, Tensor! gu_buf, Tensor! slot_out_buf, "
++        "Tensor! tile_meta_buf, Tensor! out) -> ()");
++    ops.impl("moe_forward_prefill_wmma", torch::kCUDA, &redshift_exl3::moe_forward_prefill_wmma);
 +
 +    ops.def(
 +        "ple_mmap_gather_cpu(Tensor ids, Tensor shard_ptrs, Tensor shard_fds, "
@@ -2103,10 +2703,10 @@ index 79f85f93b9..29236e1915 100644
  
 diff --git a/vllm/models/qwen4_exp/amd/exl3_moe.py b/vllm/models/qwen4_exp/amd/exl3_moe.py
 new file mode 100644
-index 0000000000..3c84de9ede
+index 0000000000..c5eb860cd3
 --- /dev/null
 +++ b/vllm/models/qwen4_exp/amd/exl3_moe.py
-@@ -0,0 +1,661 @@
+@@ -0,0 +1,904 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# Native RDNA4 (gfx1201) EXL3 QTIP (mul1, K in {5, 6}) Fused-MoE block for Qwen4-35B-A3B
 +# in vllm-redshift. Zero runtime dependency on exllamav3.
@@ -2126,18 +2726,32 @@ index 0000000000..3c84de9ede
 +
 +from vllm.config import VllmConfig
 +from vllm.logger import init_logger
-+from vllm.model_executor.layers.linear import ReplicatedLinear
-+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
++from vllm.model_executor.layers.linear import (
++    LinearBase,
++    ReplicatedLinear,
++    UnquantizedLinearMethod,
++)
++from vllm.model_executor.layers.quantization.base_config import (
++    QuantizationConfig,
++    QuantizeMethodBase,
++)
++from vllm.model_executor.layers.quantization.online.fp8 import (
++    Fp8PerTensorOnlineLinearMethod,
++)
 +from vllm.model_executor.models.qwen3_moe import Qwen3MoeMLP as Qwen3NextMLP
 +from vllm.model_executor.models.utils import AutoWeightsLoader
-+from vllm.utils.torch_utils import direct_register_custom_op
++from vllm.model_executor.utils import set_weight_attrs
++from vllm.utils.torch_utils import (
++    direct_register_custom_op,
++    get_accelerator_view_from_cpu_tensor,
++)
 +
 +logger = init_logger(__name__)
 +
 +# Maximum token count routed to the fused wave32 decode/verify kernel (HIP-graph capturable).
 +# Covers M=1 decode, MTP-k verify, DFlash2 (block_size=8) multi-stream verify, and short
 +# prompts up to 128 tokens (faster than reconstructing all 256 experts and 100% HIP-graph safe).
-+_MAX_DECODE_M = 128
++_MAX_DECODE_M = 96
 +_MAX_FUSED_BLOCK_M = 16
 +_PREFILL_EXPERT_CHUNK = 32
 +_GROUP_BUF_ELEMS = 6 * 256  # grp_expert[256] + grp_cnt[256] + grp_mts[256*4]
@@ -2152,6 +2766,32 @@ index 0000000000..3c84de9ede
 +    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
 +] = {}
 +_PREFILL_W_CACHE: dict[tuple[torch.device, int, int], torch.Tensor] = {}
++_WMMA_SCRATCH_CACHE: dict[
++    tuple[torch.device, int, int],
++    tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
++] = {}
++
++
++def _get_wmma_prefill_scratch(
++    device: torch.device, S: int, K: int, N: int, E: int
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Reusable per-device prefill scratch shared across all 40 MoE layers."""
++    key = (device, K, N)
++    entry = _WMMA_SCRATCH_CACHE.get(key)
++    max_tiles = min(S, E + (S + 63) // 64)
++    tile_meta_len = max_tiles * 3 + 1
++    if entry is None or entry[0] < S or entry[4].numel() < tile_meta_len:
++        # Grow geometrically / cleanly to avoid repeated reallocs on varying prompt lengths
++        cap_s = max(S, entry[0] if entry is not None else 0)
++        cap_tiles = min(cap_s, E + (cap_s + 63) // 64) * 3 + 1
++        x_had = torch.empty((cap_s * K,), dtype=torch.bfloat16, device=device)
++        gu = torch.empty((2 * cap_s * N,), dtype=torch.bfloat16, device=device)
++        slot_out = torch.empty((cap_s, K), dtype=torch.float32, device=device)
++        tile_meta = torch.empty((cap_tiles,), dtype=torch.int32, device=device)
++        entry = (cap_s, x_had, gu, slot_out, tile_meta)
++        _WMMA_SCRATCH_CACHE[key] = entry
++    _, x_had, gu, slot_out, tile_meta = entry
++    return x_had, gu, slot_out[:S], tile_meta
 +
 +
 +def _get_exl3_ext():
@@ -2159,13 +2799,14 @@ index 0000000000..3c84de9ede
 +    global _EXL3_EXT
 +    if _EXL3_EXT is not None:
 +        return _EXL3_EXT
-+    try:
-+        import vllm._qwen4_exl3_rdna4  # noqa: F401  # type: ignore[import-not-found]
++    if os.environ.get("VLLM_REDSHIFT_EXL3_JIT", "0") != "1":
++        try:
++            import vllm._qwen4_exl3_rdna4  # noqa: F401  # type: ignore[import-not-found]
 +
-+        _EXL3_EXT = torch.ops._qwen4_exl3_rdna4
-+        return _EXL3_EXT
-+    except ImportError:
-+        pass
++            _EXL3_EXT = torch.ops._qwen4_exl3_rdna4
++            return _EXL3_EXT
++        except ImportError:
++            pass
 +
 +    # Fallback: compile our in-tree HIP source once into cache (dev workflow)
 +    from torch.utils.cpp_extension import load
@@ -2484,11 +3125,45 @@ index 0000000000..3c84de9ede
 +        )
 +        return out
 +
-+    # Fast prefill path (M > 32):
-+    # Chunked transposed BF16 reconstruction [B, 2*N, K] / [B, K, N] + single
-+    # col-major hipBLASLt torch._grouped_mm per chunk (zero per-expert Python loop!).
-+    # Scatter into non-overlapping [M * topk, K] slots and reduce in fixed 0..topk-1 order
-+    # so prefill has zero atomicAdd non-determinism and exact parity with decode.
++    # Fast fused EXL3-to-WMMA prefill path (zero 1.61 GB/layer BF16 weight roundtrip,
++    # zero host sync, reusable scratch across all 40 layers, deterministic topk sum!)
++    E = gate_trellis.shape[0]
++    if E <= 256 and os.environ.get("VLLM_REDSHIFT_WMMA_PREFILL", "1") != "0":
++        S = M * topk
++        flat_ids = topk_ids.reshape(-1)
++        flat_weights = topk_weights.reshape(-1)
++        token_idx = torch.arange(M, device=x.device, dtype=torch.int64).repeat_interleave(topk)
++        order = torch.argsort(flat_ids)
++        sorted_e = flat_ids[order]
++        sorted_t = token_idx[order]
++        sorted_w = flat_weights[order]
++        x_had_buf, gu_buf, slot_out_buf, tile_meta_buf = _get_wmma_prefill_scratch(
++            x.device, S, K, N, E
++        )
++        ext.moe_forward_prefill_wmma(
++            x.contiguous(),
++            sorted_t,
++            sorted_e,
++            sorted_w,
++            order,
++            gate_trellis,
++            gate_suh,
++            gate_svh,
++            up_trellis,
++            up_suh,
++            up_svh,
++            down_trellis,
++            down_suh,
++            down_svh,
++            x_had_buf,
++            gu_buf,
++            slot_out_buf,
++            tile_meta_buf,
++            out,
++        )
++        return out
++
++    # Fallback chunked BF16 reconstruct + torch._grouped_mm path (for E > 256 or A/B check)
 +    slot_out = torch.empty((M * topk, K), dtype=torch.float32, device=x.device)
 +    flat_ids = topk_ids.reshape(-1)
 +    flat_weights = topk_weights.reshape(-1)
@@ -2768,11 +3443,207 @@ index 0000000000..3c84de9ede
 +        if regular:
 +            loaded.update(AutoWeightsLoader(self).load_weights(regular))
 +        return loaded
++
++
++class HostPinnedEmbeddingMethod(QuantizeMethodBase):
++    """Zero-copy PCIe pinned host-RAM embedding method for VocabParallelEmbedding.
++
++    Keeps the BF16 embedding table in pinned system RAM (0 GiB GPU VRAM) via
++    vLLM's native UVA `get_accelerator_view_from_cpu_tensor` (`hipHostAllocMapped`
++    + `hipHostGetDevicePointer`) and executes standard `F.embedding` directly
++    over PCIe (100% torch.compile & HIP-graph safe, ~10 us at M=8, 0.000000 KLD).
++    """
++
++    supports_pre_processed_weights = True
++
++    def create_weights(
++        self,
++        layer: torch.nn.Module,
++        input_size_per_partition: int,
++        output_partition_sizes: list[int],
++        input_size: int,
++        output_size: int,
++        params_dtype: torch.dtype,
++        **extra_weight_attrs,
++    ) -> None:
++        del input_size, output_size
++        weight = nn.Parameter(
++            torch.empty(
++                sum(output_partition_sizes),
++                input_size_per_partition,
++                dtype=params_dtype,
++                device="cpu",
++                pin_memory=True,
++            ),
++            requires_grad=False,
++        )
++        set_weight_attrs(weight, {"input_dim": 1, "output_dim": 0})
++        layer.register_parameter("weight", weight)
++        set_weight_attrs(weight, extra_weight_attrs)
++        layer.register_buffer("_cuda_embed_view", None, persistent=False)
++
++    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
++        if layer._cuda_embed_view is not None:
++            return
++        cpu_w = layer.weight.data
++        if not cpu_w.is_cpu:
++            cpu_w = cpu_w.cpu()
++        if not cpu_w.is_pinned():
++            cpu_w = cpu_w.pin_memory()
++            layer.weight = nn.Parameter(cpu_w, requires_grad=False)
++        # Keep the pinned CPU backing tensor referenced + register its zero-copy CUDA view
++        cuda_view = get_accelerator_view_from_cpu_tensor(cpu_w)
++        layer.register_buffer("_cuda_embed_view", cuda_view, persistent=False)
++        logger.info(
++            "Qwen4 RedShift host-RAM embed_tokens UVA-mapped: %s (%s, %.1f MiB freed from VRAM, ptr=0x%x)",
++            tuple(cpu_w.shape),
++            cpu_w.dtype,
++            cpu_w.nbytes / (1024 * 1024),
++            int(cuda_view.data_ptr()),
++        )
++
++    def apply(
++        self,
++        layer: torch.nn.Module,
++        x: torch.Tensor,
++        bias: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        del layer, x, bias
++        raise RuntimeError("HostPinnedEmbeddingMethod does not support linear apply()")
++
++    def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
++        view = layer._cuda_embed_view
++        if input_.is_cuda and view is not None:
++            vocab = view.shape[0]
++            valid = (input_ >= 0) & (input_ < vocab)
++            safe_ids = torch.where(valid, input_, torch.zeros_like(input_))
++            out = F.embedding(safe_ids, view)
++            return out.masked_fill(~valid.unsqueeze(-1), 0)
++        return F.embedding(input_.cpu(), layer.weight).to(input_.device)
++
++
++class RedShiftOnlineFp8DenseConfig(QuantizationConfig):
++    """Selective online per-tensor FP8 quantizer for Qwen4 GDN + QSA dense layers.
++
++    On RDNA4 (gfx1201), per-tensor FP8 (`ROCmFP8ScaledMMLinearKernel`) achieves
++    31.5 dB weight SQNR (within 0.1 dB of 128x128 blockwise FP8) while avoiding
++    the 5.7x blockwise Triton slowdown. Targets only the large GDN/QSA projections
++    (`in_proj_qkvz`, `qkv_proj`, and optionally `out_proj`/`o_proj`), leaving
++    small/sensitive projections (`in_proj_ba`, `indexer`, `HC`, `shared_expert`,
++    `router`, `ple`, `visual`) in untouched BF16.
++    """
++
++    def __init__(
++        self,
++        mode: str = "all",
++        base_quant_config: QuantizationConfig | None = None,
++    ) -> None:
++        super().__init__()
++        self.mode = mode.lower()
++        self.base_quant_config = base_quant_config
++        if self.mode == "qkv":
++            self._target_suffixes = (".in_proj_qkvz", ".qkv_proj")
++        else:
++            self._target_suffixes = (
++                ".in_proj_qkvz",
++                ".out_proj",
++                ".qkv_proj",
++                ".o_proj",
++            )
++
++    def get_name(self):
++        return "fp8"
++
++    def get_supported_act_dtypes(self) -> list[torch.dtype]:
++        return [torch.bfloat16, torch.float16]
++
++    @classmethod
++    def get_min_capability(cls) -> int:
++        return 89
++
++    @staticmethod
++    def get_config_filenames() -> list[str]:
++        return []
++
++    @classmethod
++    def from_config(cls, config: dict) -> "RedShiftOnlineFp8DenseConfig":
++        return cls(mode=str(config.get("mode", "all")))
++
++    def get_quant_method(
++        self, layer: torch.nn.Module, prefix: str
++    ) -> QuantizeMethodBase | None:
++        base_method = (
++            self.base_quant_config.get_quant_method(layer, prefix)
++            if self.base_quant_config is not None
++            else None
++        )
++        if isinstance(layer, LinearBase) and prefix.endswith(self._target_suffixes):
++            # Only apply online FP8 when checkpoint left this projection unquantized (BF16)
++            if base_method is None or isinstance(base_method, UnquantizedLinearMethod):
++                return Fp8PerTensorOnlineLinearMethod()
++            return base_method
++        if base_method is not None:
++            return base_method
++        if isinstance(layer, LinearBase):
++            return UnquantizedLinearMethod()
++        return None
++
++
++def is_redshift_fp8_fast_enabled() -> bool:
++    """Master opt-in toggle for QKV + lm_head per-tensor FP8 fast mode (default off = lossless)."""
++    return os.environ.get("VLLM_QWEN4_FP8_FAST", "0").strip().lower() in (
++        "1",
++        "true",
++        "yes",
++        "on",
++    )
++
++
++def get_redshift_online_fp8_dense_config(
++    base_quant_config: QuantizationConfig | None,
++) -> QuantizationConfig | None:
++    """Return selective online per-tensor FP8 config when VLLM_QWEN4_FP8_FAST=1 or VLLM_QWEN4_FP8_DENSE is set."""
++    mode = os.environ.get("VLLM_QWEN4_FP8_DENSE", "").strip().lower()
++    if not mode and is_redshift_fp8_fast_enabled():
++        mode = "qkv"
++    if mode in ("1", "all", "qkv"):
++        return RedShiftOnlineFp8DenseConfig(
++            mode=mode, base_quant_config=base_quant_config
++        )
++    return base_quant_config
 diff --git a/vllm/models/qwen4_exp/amd/model.py b/vllm/models/qwen4_exp/amd/model.py
-index 5cd0bfac47..ce0850ded6 100644
+index 5cd0bfac47..82ce5c75af 100644
 --- a/vllm/models/qwen4_exp/amd/model.py
 +++ b/vllm/models/qwen4_exp/amd/model.py
-@@ -35,6 +35,7 @@ from vllm.model_executor.models.interfaces import (
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Inference-only Qwen4Exp model."""
+ 
++import os
+ from collections.abc import Iterable
+ from itertools import islice
+ 
+@@ -10,7 +11,7 @@ from torch import nn
+ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
+ 
+ from vllm.compilation.decorators import support_torch_compile
+-from vllm.config import VllmConfig
++from vllm.config import VllmConfig, replace
+ from vllm.distributed import get_pp_group
+ from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+@@ -25,6 +26,10 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
+     MambaStateShapeCalculator,
+ )
+ from vllm.model_executor.layers.quantization import QuantizationConfig
++from vllm.model_executor.layers.quantization.online.fp8 import (
++    Fp8PerTensorOnlineLinearMethod,
++)
++from vllm.platforms import current_platform
+ from vllm.model_executor.layers.vocab_parallel_embedding import (
+     ParallelLMHead,
+     VocabParallelEmbedding,
+@@ -35,6 +40,7 @@ from vllm.model_executor.models.interfaces import (
      MambaStateShapes,
      MixtureOfExperts,
      MultiModalEmbeddings,
@@ -2780,15 +3651,56 @@ index 5cd0bfac47..ce0850ded6 100644
      SupportsHCSP,
      SupportsLoRA,
      SupportsMRoPE,
-@@ -78,6 +79,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+@@ -78,6 +84,13 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
  from vllm.v1.kv_cache_interface import MambaSpec
  
  from ..common.hyperconnection import is_hc_sequence_parallel_enabled
-+from .exl3_moe import Qwen4RedShiftEXL3SparseMoeBlock, has_redshift_exl3_experts
++from .exl3_moe import (
++    HostPinnedEmbeddingMethod,
++    Qwen4RedShiftEXL3SparseMoeBlock,
++    get_redshift_online_fp8_dense_config,
++    has_redshift_exl3_experts,
++    is_redshift_fp8_fast_enabled,
++)
  from .hyperconnection import GatedResidual, HyperConnectionConfig
  from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
  from .ops.sequence_parallel import sp_reduce_scatter, sp_shard
-@@ -251,11 +253,19 @@ class Qwen4ExpDecoderLayer(nn.Module):
+@@ -220,10 +233,16 @@ class Qwen4ExpDecoderLayer(nn.Module):
+                 use_sequence_parallel=self.use_hc_sequence_parallel,
+             )
+ 
++        dense_quant_config = get_redshift_online_fp8_dense_config(quant_config)
+         if layer_type == "linear_attention":
++            gdn_vllm_config = (
++                replace(vllm_config, quant_config=dense_quant_config)
++                if dense_quant_config is not quant_config
++                else vllm_config
++            )
+             self.linear_attn = QwenGatedDeltaNetAttention(
+                 config,
+-                vllm_config=vllm_config,
++                vllm_config=gdn_vllm_config,
+                 prefix=f"{prefix}.linear_attn",
+                 gqa_interleaved_layout=False,
+                 reduce_results=not self.use_hc_sequence_parallel,
+@@ -235,7 +254,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
+                     config,
+                     model_config=vllm_config.model_config,
+                     cache_config=vllm_config.cache_config,
+-                    quant_config=quant_config,
++                    quant_config=dense_quant_config,
+                     prefix=f"{prefix}.self_attn",
+                     reduce_results=not self.use_hc_sequence_parallel,
+                 )
+@@ -244,18 +263,26 @@ class Qwen4ExpDecoderLayer(nn.Module):
+                     vllm_config=vllm_config,
+                     config=config,
+                     layer_id=self.layer_idx,
+-                    quant_config=quant_config,
++                    quant_config=dense_quant_config,
+                     prefix=f"{prefix}.self_attn",
+                     reduce_results=not self.use_hc_sequence_parallel,
+                 )
          else:
              raise ValueError(f"Invalid layer_type {layer_type}")
  
@@ -2813,7 +3725,7 @@ index 5cd0bfac47..ce0850ded6 100644
  
          hc_config = HyperConnectionConfig(
              hc_count=config.hc_count,
-@@ -284,6 +294,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
+@@ -284,6 +311,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
          input_ids: torch.Tensor | None,
          query_start_loc: torch.Tensor | None,
          ngram_context: torch.Tensor | None,
@@ -2821,7 +3733,7 @@ index 5cd0bfac47..ce0850ded6 100644
      ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
          attn_hc = self.attn_hyper_connection
          if self.ple is not None:
-@@ -315,6 +326,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
+@@ -315,6 +343,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
          if self.use_hc_sequence_parallel:
              # Positions retain the full token axis for both text and MRoPE inputs.
              block_input = sp_all_gather(block_input)[: positions.shape[-1]]
@@ -2830,7 +3742,26 @@ index 5cd0bfac47..ce0850ded6 100644
          if self.layer_type == "linear_attention":
              attn_out = self.linear_attn(hidden_states=block_input)
          elif self.layer_type in _QSA_LAYER_TYPES:
-@@ -494,6 +507,7 @@ class Qwen4ExpModel(nn.Module):
+@@ -430,8 +460,17 @@ class Qwen4ExpModel(nn.Module):
+         )
+         self.embed_tokens: VocabParallelEmbedding | PPMissingLayer
+         if get_pp_group().is_first_rank:
++            default_host_embed = "1" if has_redshift_exl3_experts(vllm_config) else "0"
++            use_host_embed = (
++                os.environ.get("VLLM_QWEN4_HOST_EMBED", default_host_embed) == "1"
++                and vllm_config.parallel_config.tensor_parallel_size == 1
++                and current_platform.is_pin_memory_available()
++                and (config.hidden_size % 8 == 0)
++            )
+             self.embed_tokens = VocabParallelEmbedding(
+-                self.vocab_size, config.hidden_size
++                self.vocab_size,
++                config.hidden_size,
++                quant_method=HostPinnedEmbeddingMethod() if use_host_embed else None,
+             )
+         else:
+             self.embed_tokens = PPMissingLayer()
+@@ -494,6 +533,7 @@ class Qwen4ExpModel(nn.Module):
              )
          else:
              self._mtp_hidden_buffer = None
@@ -2838,7 +3769,7 @@ index 5cd0bfac47..ce0850ded6 100644
          # --monokernel: the GDN layers of decode / MTP verify steps as persistent
          # launches (specialized_decode); None runs the stock forward only
          self.mono = build_specialized_decode(self, vllm_config)
-@@ -570,10 +584,12 @@ class Qwen4ExpModel(nn.Module):
+@@ -570,10 +610,12 @@ class Qwen4ExpModel(nn.Module):
          block_output = None
          injection = None
          last_layer = None
@@ -2851,7 +3782,7 @@ index 5cd0bfac47..ce0850ded6 100644
              hidden_states, block_output, injection = layer(
                  hidden_states=hidden_states,
                  prev_block_output=block_output,
-@@ -582,6 +598,7 @@ class Qwen4ExpModel(nn.Module):
+@@ -582,6 +624,7 @@ class Qwen4ExpModel(nn.Module):
                  input_ids=input_ids,
                  query_start_loc=query_start_loc,
                  ngram_context=ngram_context,
@@ -2859,7 +3790,7 @@ index 5cd0bfac47..ce0850ded6 100644
              )
              if deepstack_input_embeds is not None and layer_idx < len(
                  deepstack_input_embeds
-@@ -649,6 +666,8 @@ class Qwen4ExpModel(nn.Module):
+@@ -649,6 +692,8 @@ class Qwen4ExpModel(nn.Module):
              # this tensor is needed by the final mixer regardless).
              num_tokens = multi_hidden.shape[0]
              self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
@@ -2868,7 +3799,7 @@ index 5cd0bfac47..ce0850ded6 100644
          return sample_hidden_states
  
      def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-@@ -698,6 +717,7 @@ class Qwen4ExpModel(nn.Module):
+@@ -698,6 +743,7 @@ class Qwen4ExpModel(nn.Module):
  class Qwen4ExpForCausalLM(
      nn.Module,
      HasInnerState,
@@ -2876,7 +3807,28 @@ index 5cd0bfac47..ce0850ded6 100644
      SupportsHCSP,
      SupportsLoRA,
      SupportsMRoPE,
-@@ -786,6 +806,13 @@ class Qwen4ExpForCausalLM(
+@@ -736,10 +782,19 @@ class Qwen4ExpForCausalLM(
+         )
+         self.lm_head: ParallelLMHead | PPMissingLayer
+         if get_pp_group().is_last_rank:
++            lm_head_env = os.environ.get("VLLM_QWEN4_FP8_LM_HEAD", "").strip().lower()
++            use_fp8_lm_head = (
++                lm_head_env in ("1", "true", "yes", "on")
++                if lm_head_env
++                else is_redshift_fp8_fast_enabled()
++            )
+             self.lm_head = ParallelLMHead(
+                 config.vocab_size,
+                 config.hidden_size,
+-                quant_config=self.quant_config,
++                quant_config=None if use_fp8_lm_head else self.quant_config,
++                quant_method=(
++                    Fp8PerTensorOnlineLinearMethod() if use_fp8_lm_head else None
++                ),
+                 prefix=maybe_prefix(prefix, "lm_head"),
+             )
+         else:
+@@ -786,6 +841,13 @@ class Qwen4ExpForCausalLM(
      def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
          return self.model.embed_input_ids(input_ids)
  
@@ -2890,7 +3842,18 @@ index 5cd0bfac47..ce0850ded6 100644
      @classmethod
      def get_ple_mamba_state_dtype_from_config(
          cls,
-@@ -1102,6 +1129,12 @@ class Qwen4ExpForConditionalGeneration(
+@@ -1004,7 +1066,9 @@ class Qwen4ExpForConditionalGeneration(
+                 self.visual = Qwen3_VisionTransformer(
+                     config.vision_config,
+                     norm_eps=config.text_config.rms_norm_eps,
+-                    quant_config=quant_config,
++                    quant_config=(
++                        None if has_redshift_exl3_experts(vllm_config) else quant_config
++                    ),
+                     input_norm=build_mm_input_norm(self.model_config),
+                     prefix=maybe_prefix(prefix, "visual"),
+                 )
+@@ -1102,6 +1166,12 @@ class Qwen4ExpForConditionalGeneration(
      def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
          return self.language_model.get_mtp_target_hidden_states()
  
@@ -3025,10 +3988,160 @@ index 8d530932c1..51caef2c64 100644
          mapper = WeightsMapper(
              orig_to_new_substr={"hyper_connection_mixer.block_inject_weight": None}
 diff --git a/vllm/models/qwen4_exp/amd/ops/qsa.py b/vllm/models/qwen4_exp/amd/ops/qsa.py
-index 61c4c75ce1..999192a5be 100644
+index 61c4c75ce1..5aa7f4766a 100644
 --- a/vllm/models/qwen4_exp/amd/ops/qsa.py
 +++ b/vllm/models/qwen4_exp/amd/ops/qsa.py
-@@ -1519,11 +1519,394 @@ def qsa_compress_groups_with_ratio(
+@@ -402,67 +402,68 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
+             mask=columns < TOPK,
+             other=-1,
+         )
+-        safe_token = tl.maximum(logical_token, 0)
+-        logical_page = safe_token // PAGE_SIZE
+-        page_offset = safe_token % PAGE_SIZE
+-        valid = (
+-            (request >= 0)
+-            & (request < num_requests)
+-            & (logical_token >= 0)
+-            & (logical_page < PAGE_TABLE_WIDTH)
+-        )
+-        physical_page = tl.load(
+-            block_table_ptr
+-            + safe_request * stride_table_req
+-            + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
+-            mask=valid,
+-            other=-1,
+-        )
+-        valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+-        # physical_page * block stride can overflow int32 for large caches.
+-        safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+-        keys = tl.load(
+-            k_cache_ptr
+-            + safe_page[None, :] * stride_k_block
+-            + page_offset[None, :] * stride_k_token
+-            + kv_head * stride_k_head
+-            + dim_offsets[:, None],
+-            mask=valid[None, :],
+-            other=0.0,
+-        )
+-        values = tl.load(
+-            v_cache_ptr
+-            + safe_page[:, None] * stride_v_block
+-            + page_offset[:, None] * stride_v_token
+-            + kv_head * stride_v_head
+-            + dim_offsets[None, :],
+-            mask=valid[:, None],
+-            other=0.0,
+-        )
+-        if IS_FP8:
+-            # e4m3 -> Q dtype is exact; keep the QK dot in Q's dtype (an fp8
+-            # QK dot measured slower and less accurate on the NVIDIA port).
+-            keys = keys.to(query.dtype)
+-            # Dequant V to fp16 for the PV dot: P <= 1 (online softmax) so
+-            # fp16 has the range, its wider mantissa is more accurate, and
+-            # the fp8->fp16 upcast with an fp16 PV dot is faster.
+-            values = values.to(tl.float16)
+-        scores = tl.dot(query, keys)
+-        # Scaling scores avoids re-quantizing a scaled query to BF16.
+-        scores *= softmax_scale_log2
+-        scores = tl.where(valid[None, :], scores, -1.0e20)
+-        next_max = tl.maximum(max_value, tl.max(scores, axis=1))
+-        alpha = tl.math.exp2(max_value - next_max)
+-        probabilities = tl.where(
+-            valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
+-        )
+-        accumulator = tl.dot(
+-            probabilities.to(values.dtype),
+-            values,
+-            acc=accumulator * alpha[:, None],
+-        )
+-        normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
+-        max_value = next_max
++        if tl.max(logical_token, axis=0) >= 0:
++            safe_token = tl.maximum(logical_token, 0)
++            logical_page = safe_token // PAGE_SIZE
++            page_offset = safe_token % PAGE_SIZE
++            valid = (
++                (request >= 0)
++                & (request < num_requests)
++                & (logical_token >= 0)
++                & (logical_page < PAGE_TABLE_WIDTH)
++            )
++            physical_page = tl.load(
++                block_table_ptr
++                + safe_request * stride_table_req
++                + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
++                mask=valid,
++                other=-1,
++            )
++            valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
++            # physical_page * block stride can overflow int32 for large caches.
++            safe_page = tl.maximum(physical_page, 0).to(tl.int64)
++            keys_nd = tl.load(
++                k_cache_ptr
++                + safe_page[:, None] * stride_k_block
++                + page_offset[:, None] * stride_k_token
++                + kv_head * stride_k_head
++                + dim_offsets[None, :],
++                mask=valid[:, None],
++                other=0.0,
++            )
++            values = tl.load(
++                v_cache_ptr
++                + safe_page[:, None] * stride_v_block
++                + page_offset[:, None] * stride_v_token
++                + kv_head * stride_v_head
++                + dim_offsets[None, :],
++                mask=valid[:, None],
++                other=0.0,
++            )
++            if IS_FP8:
++                # e4m3 -> Q dtype is exact; keep the QK dot in Q's dtype (an fp8
++                # QK dot measured slower and less accurate on the NVIDIA port).
++                keys_nd = keys_nd.to(query.dtype)
++                # Dequant V to fp16 for the PV dot: P <= 1 (online softmax) so
++                # fp16 has the range, its wider mantissa is more accurate, and
++                # the fp8->fp16 upcast with an fp16 PV dot is faster.
++                values = values.to(tl.float16)
++            scores = tl.dot(query, tl.trans(keys_nd))
++            # Scaling scores avoids re-quantizing a scaled query to BF16.
++            scores *= softmax_scale_log2
++            scores = tl.where(valid[None, :], scores, -1.0e20)
++            next_max = tl.maximum(max_value, tl.max(scores, axis=1))
++            alpha = tl.math.exp2(max_value - next_max)
++            probabilities = tl.where(
++                valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0
++            )
++            accumulator = tl.dot(
++                probabilities.to(values.dtype),
++                values,
++                acc=accumulator * alpha[:, None],
++            )
++            normalizer = normalizer * alpha + tl.sum(probabilities, axis=1)
++            max_value = next_max
+ 
+     has_values = normalizer > 0
+     normalized_output = tl.where(
+@@ -1279,10 +1280,15 @@ def qsa_sparse_paged_attention(
+     elif base_programs <= 512:
+         block_n, target_splits, partial_warps = 64, 4, 2
+     else:
+-        block_n, target_splits, partial_warps = 64, 1, 2
+-        if cdna_version in (3, 4):
+-            # FP8 K/V on CDNA3 and CDNA4 is faster with one warp per program.
+-            partial_warps = 1
++        if current_platform.is_rocm() and cdna_version is None:
++            # RDNA4 (gfx1201): BN=16 avoids VGPR scratch spilling on HEAD_DIM=256
++            # and delivers 1.6x–3.1x faster sparse QSA prefill than BN=64.
++            block_n, target_splits, partial_warps = 16, 1, 2
++        else:
++            block_n, target_splits, partial_warps = 64, 1, 2
++            if cdna_version in (3, 4):
++                # FP8 K/V on CDNA3 and CDNA4 is faster with one warp per program.
++                partial_warps = 1
+     # gfx942 and gfx950 have a 64 KiB LDS limit. One software-pipelining
+     # stage keeps the wide TP4 tile within that shared-memory budget.
+     partial_stages = 1 if current_platform.is_rocm() else 2
+@@ -1519,11 +1525,394 @@ def qsa_compress_groups_with_ratio(
      return pooled, first_positions
  
  

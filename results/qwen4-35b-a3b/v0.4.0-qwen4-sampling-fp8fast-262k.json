@@ -1,0 +1,183 @@
+{
+  "model": "Qwen4-35B-A3B-RedShift-6bpw",
+  "max_tokens": 512,
+  "modes": {
+    "thinking_recommended": {
+      "mean_decode_tps": 135.9,
+      "peak_decode_tps": 209.53,
+      "min_decode_tps": 99.6,
+      "mean_e2e_tps": 130.89,
+      "peak_e2e_tps": 198.54,
+      "prompts": {
+        "math": {
+          "prompt_tokens": 59,
+          "completion_tokens": 512,
+          "ttft_s": 0.14,
+          "gen_s": 2.4388,
+          "e2e_s": 2.5788,
+          "decode_tps": 209.53,
+          "e2e_tps": 198.54,
+          "text_preview": "We need n\u00b2 + 19n + 92 = k\u00b2 for positive integer n, k nonnegative integer.  Multiply by 4: 4n\u00b2 + 76n + 368 = 4k\u00b2 (2n + 19"
+        },
+        "code": {
+          "prompt_tokens": 58,
+          "completion_tokens": 512,
+          "ttft_s": 0.1262,
+          "gen_s": 4.1448,
+          "e2e_s": 4.2711,
+          "decode_tps": 123.29,
+          "e2e_tps": 119.88,
+          "text_preview": "The user is asking for a Python module that includes the following: 1. A thread-safe LRU cache with TTL-based expiration"
+        },
+        "code_edit": {
+          "prompt_tokens": 291,
+          "completion_tokens": 512,
+          "ttft_s": 0.1596,
+          "gen_s": 4.196,
+          "e2e_s": 4.3557,
+          "decode_tps": 121.78,
+          "e2e_tps": 117.55,
+          "text_preview": "The user wants a refactored version with full type annotations, dataclasses, input validation, and docstrings, preservin"
+        },
+        "json": {
+          "prompt_tokens": 92,
+          "completion_tokens": 512,
+          "ttft_s": 0.171,
+          "gen_s": 4.0781,
+          "e2e_s": 4.2491,
+          "decode_tps": 125.3,
+          "e2e_tps": 120.5,
+          "text_preview": "The user wants a JSON array of 15 records with specific keys. Output only valid JSON. Let me create realistic GPU server"
+        },
+        "prose": {
+          "prompt_tokens": 52,
+          "completion_tokens": 512,
+          "ttft_s": 0.0941,
+          "gen_s": 5.1307,
+          "e2e_s": 5.2248,
+          "decode_tps": 99.6,
+          "e2e_tps": 97.99,
+          "text_preview": "The user wants a vivid, atmospheric short story about a coastal observatory engineer who notices a repeating prime-numbe"
+        }
+      }
+    },
+    "non_thinking_recommended": {
+      "mean_decode_tps": 174.86,
+      "peak_decode_tps": 219.95,
+      "min_decode_tps": 74.71,
+      "mean_e2e_tps": 166.65,
+      "peak_e2e_tps": 209.83,
+      "prompts": {
+        "math": {
+          "prompt_tokens": 60,
+          "completion_tokens": 512,
+          "ttft_s": 0.1168,
+          "gen_s": 2.3232,
+          "e2e_s": 2.44,
+          "decode_tps": 219.95,
+          "e2e_tps": 209.83,
+          "text_preview": "# Finding All Positive Integers $n$ Such That $n^2 + 19n + 92$ Is a Perfect Square  ## Setting Up the Problem  We want t"
+        },
+        "code": {
+          "prompt_tokens": 59,
+          "completion_tokens": 512,
+          "ttft_s": 0.1255,
+          "gen_s": 3.2999,
+          "e2e_s": 3.4254,
+          "decode_tps": 154.85,
+          "e2e_tps": 149.47,
+          "text_preview": "```python \"\"\" Thread-safe LRU Cache with TTL Expiration and Fenwick Tree (BIT) for Range-Add / Point-Query.  Author: Exa"
+        },
+        "code_edit": {
+          "prompt_tokens": 292,
+          "completion_tokens": 512,
+          "ttft_s": 0.1496,
+          "gen_s": 2.4127,
+          "e2e_s": 2.5622,
+          "decode_tps": 211.8,
+          "e2e_tps": 199.82,
+          "text_preview": "```python \"\"\"Order book module for managing buy and sell orders at various price levels.\"\"\"  from dataclasses import dat"
+        },
+        "json": {
+          "prompt_tokens": 93,
+          "completion_tokens": 512,
+          "ttft_s": 0.1554,
+          "gen_s": 2.399,
+          "e2e_s": 2.5544,
+          "decode_tps": 213.0,
+          "e2e_tps": 200.44,
+          "text_preview": "```json [   {     \"id\": \"GPU-001\",     \"hostname\": \"a100-train-01.lab.internal\",     \"datacenter\": \"us-east-1\",     \"rac"
+        },
+        "prose": {
+          "prompt_tokens": 53,
+          "completion_tokens": 512,
+          "ttft_s": 0.1089,
+          "gen_s": 6.8394,
+          "e2e_s": 6.9483,
+          "decode_tps": 74.71,
+          "e2e_tps": 73.69,
+          "text_preview": "# The Signal Floor  The seismograph room sat at the end of a concrete corridor that smelled of salt and dehumidifier exh"
+        }
+      }
+    },
+    "greedy_t0": {
+      "mean_decode_tps": 156.28,
+      "peak_decode_tps": 282.24,
+      "min_decode_tps": 105.78,
+      "mean_e2e_tps": 150.32,
+      "peak_e2e_tps": 266.75,
+      "prompts": {
+        "math": {
+          "prompt_tokens": 59,
+          "completion_tokens": 512,
+          "ttft_s": 0.1089,
+          "gen_s": 1.8105,
+          "e2e_s": 1.9194,
+          "decode_tps": 282.24,
+          "e2e_tps": 266.75,
+          "text_preview": "We need to find all positive integers $n$ such that $n^2 + 19n + 92 = k^2$ for some nonnegative integer $k$.  Let me set"
+        },
+        "code": {
+          "prompt_tokens": 58,
+          "completion_tokens": 512,
+          "ttft_s": 0.1104,
+          "gen_s": 4.008,
+          "e2e_s": 4.1184,
+          "decode_tps": 127.49,
+          "e2e_tps": 124.32,
+          "text_preview": "The user is asking for a clean, well-documented Python implementation of the following: 1. A thread-safe LRU cache with "
+        },
+        "code_edit": {
+          "prompt_tokens": 291,
+          "completion_tokens": 512,
+          "ttft_s": 0.1372,
+          "gen_s": 3.7699,
+          "e2e_s": 3.9072,
+          "decode_tps": 135.55,
+          "e2e_tps": 131.04,
+          "text_preview": "The user wants a refactored version with full type annotations, dataclasses, input validation, and docstrings, preservin"
+        },
+        "json": {
+          "prompt_tokens": 92,
+          "completion_tokens": 512,
+          "ttft_s": 0.1504,
+          "gen_s": 3.9206,
+          "e2e_s": 4.071,
+          "decode_tps": 130.34,
+          "e2e_tps": 125.77,
+          "text_preview": "The user wants a JSON array of 15 realistic GPU server hardware inventory records. Keys: id, hostname, datacenter, rack,"
+        },
+        "prose": {
+          "prompt_tokens": 52,
+          "completion_tokens": 512,
+          "ttft_s": 0.1059,
+          "gen_s": 4.8309,
+          "e2e_s": 4.9368,
+          "decode_tps": 105.78,
+          "e2e_tps": 103.71,
+          "text_preview": "The user wants a vivid, atmospheric short story about a coastal observatory engineer who notices a repeating prime-numbe"
+        }
+      }
+    }
+  }
+}

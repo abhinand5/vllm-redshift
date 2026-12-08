@@ -19,14 +19,14 @@ Upstream vLLM routinely launches new architectures only for NVIDIA Hopper/Blackw
 
 All numbers on 1× Radeon AI PRO R9700 (32 GB).
 
-| | **[Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md)** · `v0.3.0` | **[Inkling-2-Mini](docs/models/inkling-2-mini.md)** · `v0.5.1` |
+| | **[Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md)** · `v0.4.0` | **[Inkling-2-Mini](docs/models/inkling-2-mini.md)** · `v0.5.1` |
 |---|---|---|
 | **Model** | 35B MoE, 3B active · vision | 26B MoE, 3.5B active · vision |
-| **Weights** | [`RedShift-6bpw`](https://huggingface.co/abhinand/Qwen4-35B-A3B-RedShift-6bpw), 26.0 GiB on GPU | [Official checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini) as shipped, 20 GiB |
-| **Quality** | KLD 0.0198 vs BF16, 25% below Official FP8 | Unchanged (no requantization) |
-| **Context** | 262K + vision · 512K text · 4 × 192K | 192K × 2 requests |
-| **Decode** | 159 tok/s mean, 244 peak · 245 total over 4 streams | 92–137 tok/s at `T=1.0` |
-| **Prefill** | 1,400–1,850 tok/s (4K–64K) | 3,700–4,600 tok/s (4K–64K) |
+| **Weights** | [`RedShift-6bpw`](https://huggingface.co/abhinand/Qwen4-35B-A3B-RedShift-6bpw), 26.0 GiB on GPU *(24.4 GiB FP8 Fast)* | [Official checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini) as shipped, 20 GiB |
+| **Quality** | KLD `0.0195` vs BF16 lossless *(0.0244 FP8 Fast, still < Official FP8 0.0264)* | Unchanged (no requantization) |
+| **Context** | 262K + vision (297K–361K KV) · 512K text · 4 × 192K | 192K × 2 requests |
+| **Decode** | 159–175 tok/s mean, 253–282 peak · 245 total over 4 streams | 92–137 tok/s at `T=1.0` |
+| **Prefill** | 2,614–3,031 tok/s lossless · 2,808–3,344 FP8 Fast (4K–64K) | 3,700–4,600 tok/s (4K–64K) |
 | **Spec decode** | DFlash2 `k=7`, lossless (MTP-3 fallback) | DSpark `k=7`, output-exact |
 | **More** | [Guide](docs/models/qwen4-35b-a3b.md) · [Changelog](models/qwen4-35b-a3b/CHANGELOG.md) | [Guide](docs/models/inkling-2-mini.md) · [Changelog](models/inkling2-mini/CHANGELOG.md) |
 
@@ -36,13 +36,23 @@ Both models ship native reasoning parsers, OpenAI tool calling and vision, and i
 
 ### Qwen4-35B-A3B
 
-On a 32 GB card you normally choose between a 3–4 bit GGUF (worse tool calling, no vision) and short context. Here you get near-BF16 quality, 262K–512K context and 159–245 tok/s inside vLLM:
+On a 32 GB card you normally choose between a 3–4 bit GGUF (worse tool calling, no vision) and short context. Here you get near-BF16 quality, 262K–512K context, 2.6K–3.3K tok/s prefill, and 159–282 tok/s decode inside vLLM:
 
-- **Near-BF16 quality in 26 GiB.** Only the routed experts are quantized (EXL3, 5–6 bit). Dense layers, attention, shared experts, `lm_head` and vision stay BF16: KLD `0.0198` vs BF16 over 16,378 tokens (`0.0201` with the default FP8 KV cache).
-- **Pure RDNA4 HIP kernels, no `exllamav3` at runtime.** AOT wave32 kernels for the EXL3 experts, plus a fused router + shared-expert MoE block (`-21%` step latency in `v0.3.0`). Source: `csrc/qwen4_exp/exl3_moe_rdna4.cu` in the [model patch](models/qwen4-35b-a3b/patches/model/0201-qwen4-amd-gfx1201-exl3-ple-mtp-dflash2.patch).
-- **The 19.1 GiB PLE table never touches VRAM.** It is streamed from NVMe with `mmap` and `posix_fadvise` (0 GiB VRAM, 0 GiB pinned RAM).
-- **NVFP4 KV cache on RDNA4.** Custom Triton kernels for Qwen4's QAT NVFP4 KV format reach 512K context (needle found at 437K) or 4 streams at 192K, with DFlash2 still on.
-- **Lossless speculative decoding.** DFlash2 `k=7` drafts with an FP8 `lm_head` while verification stays BF16, so output matches the target model. Falls back to the built-in MTP-3 head.
+- **Near-BF16 quality in 26 GiB (default lossless).** Only routed experts are quantized (EXL3, 5–6 bit). Dense layers, attention, shared experts, `lm_head`, and vision stay BF16: KLD **`0.0195`** vs BF16 over 16,378 tokens on `v0.4.0` (with FP8 KV cache).
+- **Pure RDNA4 HIP & BF16 WMMA kernels, no `exllamav3` at runtime.** AOT wave32 kernels for EXL3 (`K ∈ {4, 5, 6}`), fused router + shared-expert MoE block, fused EXL3-to-BF16-WMMA prefill, and coalesced RDNA4 QSA sparse prefill (**2.0–2.3× faster prefill**, **2.2× faster 166K concurrent needles** in `v0.4.0`). Source: `csrc/qwen4_exp/exl3_moe_rdna4.cu` in the [model patch](models/qwen4-35b-a3b/patches/model/0201-qwen4-amd-gfx1201-exl3-ple-mtp-dflash2.patch).
+- **Zero-copy host-RAM `embed_tokens` + NVMe-offloaded PLE.** Input embeddings stay in pinned host RAM (`+0.96 GiB` VRAM free, `0.00000` KLD) and the 19.1 GiB PLE table streams from NVMe via `mmap` + `posix_fadvise`.
+- **One optional speed toggle (`VLLM_QWEN4_FP8_FAST=1`).** Default is 100% lossless (`0.0195` KLD); setting `VLLM_QWEN4_FP8_FAST=1` puts `QKV` + shared `lm_head` into RDNA4 per-tensor FP8 (`0.0244` KLD, still below Official FP8 `0.0264`), reclaiming another `1.64 GiB` VRAM (`361K` KV pool) and pushing prefill to **`3,344 tok/s`** and decode up to **`175 mean / 282 peak tok/s`**.
+- **NVFP4 KV cache + lossless speculative decoding.** Native RDNA4 QAT NVFP4 KV reaches 512K context or 4 streams at 192K; DFlash2 `k=7` drafts losslessly with an FP8 `lm_head` (MTP-3 fallback built in).
+
+<details>
+<summary>Qwen4-35B-A3B v0.4.0 vs v0.3.0 chart on 1× R9700 (full tables in docs/models/qwen4-35b-a3b.md)</summary>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/qwen4-35b-a3b-r9700-dark.svg">
+  <img alt="Qwen4-35B-A3B on one Radeon AI PRO R9700: v0.4.0 Lossless and FP8 Fast vs v0.3.0." src="./assets/qwen4-35b-a3b-r9700-light.svg" width="800">
+</picture>
+
+</details>
 
 ### Inkling-2-Mini
 
@@ -76,8 +86,11 @@ git clone --recursive https://github.com/abhinand5/vllm-redshift && cd vllm-reds
 ```bash
 scripts/build-image.sh qwen4-35b-a3b   # or IMAGE=ghcr.io/abhinand5/vllm-redshift:qwen4-35b-a3b
 
-# default: 262K context + vision, FP8 KV
+# default: 262K context + vision, FP8 KV, lossless (0.0195 KLD)
 MODEL_DIR=~/models/Qwen4-35B-A3B-RedShift-6bpw scripts/serve.sh qwen4-35b-a3b
+
+# optional FP8 fast mode: QKV + shared lm_head in FP8 (0.0244 KLD, 361K KV, up to 3.3K prefill / 282 decode)
+VLLM_QWEN4_FP8_FAST=1 MODEL_DIR=~/models/Qwen4-35B-A3B-RedShift-6bpw scripts/serve.sh qwen4-35b-a3b
 
 # long_ctx: 512K context, text only, NVFP4 KV
 MODE=long_ctx MODEL_DIR=~/models/Qwen4-35B-A3B-RedShift-6bpw scripts/serve.sh qwen4-35b-a3b

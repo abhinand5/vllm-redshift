@@ -1,5 +1,5 @@
 redshift patch: core/0101-rocm-rdna4-gpu-max-hw-queues.patch
-cut from: ad1d7b4053..c2e73ba33c -- vllm/platforms/rocm.py
+cut from: ad1d7b4053..65c73845f1 -- vllm/platforms/rocm.py
 commits:
   c56587594e Abhinand B: [ROCm] Set GPU_MAX_HW_QUEUES=2 on RDNA4 (gfx12xx)
 
