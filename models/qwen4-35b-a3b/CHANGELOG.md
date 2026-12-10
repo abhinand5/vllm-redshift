@@ -1,5 +1,30 @@
 # Changelog — qwen4-35b-a3b
 
+## v0.6.0 (2026-12-10)
+
+**RDNA4 `i8a8` WMMA prefill stack — `8,046 tok/s` 8K prefill (`+56.5%` vs `v0.5.0`) and `7,068 tok/s` 16K prefill (`+32.6%`) on 1× R9700 (`gfx1201`) with `0.02333` exact 16.4K KLD (`94.81%` Top-1 — still 11.7% better than Official FP8 `0.0264`), `64/64` prefix-cache GDN checkpoint parity, `256/256` greedy determinism, and zero decode regression:**
+
+- **EXL3 MoE `i8a8` WMMA Prefill (`moe_forward_prefill_i8a8_m256`, `csrc/qwen4_exp/exl3_moe_rdna4.cu`):**
+  - Replaced FP16-WMMA prefill with a Group-128 INT8 `iu8` WMMA EXL3 MoE kernel (`M=128`, 16 warps, 1024-thread tile builder, 128-bit `uint4` top-k reduction) — cuts 40-layer MLP prefill from **`622.6 ms → 377.8 ms` (`1.65×` faster)** with zero checkpoint changes.
+- **Direct-B Double-Buffered Group-128 `i8a8` Dense Prefill (`w8a8_i8_g128_bm64_kernel`):**
+  - 4-warp (`128`-thread) double-buffered `sh_A[2][64][72]` (`9.4 KB` LDS, direct-L2 `W_packed`, `cos=1.000000`) for GDN `in_proj_qkvz`/`out_proj`, QSA `qkv_proj`/`o_proj`, and `HC.down` (`M >= 256`; disable via `VLLM_QWEN4_DENSE_I8A8=0`).
+  - Shared expert prefill remains lossless `unpack+BF16` (ties `w8a8` at `18.6 ms/40L` with zero activation quantization error).
+- **Fused HyperConnection Quantization + Lossless W8A16 `HC.up` (`hyperconnection.py`):**
+  - Fused Group-128 `xn` quantization into `hc_combine_norm_quant_prefill_rdna4` + `w8a8_i8_g128_prequant_prefill_rdna4`, eliminating 78× HBM re-reads of the 134 MB `xn` tensor (`~10.5 GB` saved per 8K prefill).
+  - Fused `HC.up + sigmoid + 4-stream mix` (`hc_up_gate_mix_i8a8_coal_kernel`) uses **lossless W8A16 BF16 WMMA** on `lowrank` (eliminates the 134 MB `gate` tensor write+read without the `+0.00294` KLD penalty caused by INT8 `_hc_silu` activation quantization).
+- **QSA Prefill v7 (`qsa_sparse_v7_bkv64_fp8_kernel` + Zero-Spill Dense Causal, `ops/qsa.py`):**
+  - Upgraded sparse QSA (`2048+`) to `BKV=64` FP8 WMMA with exact Granlund-Montgomery fast division, skip-rescale when `nmax <= max_val`, and 4×4 in-register V byte transpose (`VLLM_QWEN4_QSA_FP8_PREFILL=1` default, opt-out `=0`).
+  - Replaced the spilling (`544 B/lane`) dense causal kernel (`0..2048`) with a zero-spill `D_SPLIT=2 BKV=32` lossless BF16 WMMA kernel (`cos=0.9999995`), cutting 10-layer QSA prefill from **`312.5 ms → 205.9 ms`**.
+- **Native RDNA4 WMMA Chunked GDN Prefill with Prefix-Cache Checkpoints (`rdna4_gdn_wmma_chunked`, `qwen_gdn_linear_attn.py`):**
+  - Single-launch BF16 WMMA chunked recurrence (`CHUNK=32, D=128`, FP32 state resident in registers, parallel 16×16 block inversion, native `checkpoint_state` export for `enable_prefix_caching=True`) — cuts 30-layer GDN recurrence from **`135 ms → 76.6 ms`** (`out cos=0.999992`, `state cos=0.999998`, **`64/64` exact prefix-cache greedy parity**; disable via `VLLM_QWEN4_GDN_WMMA=0`).
+- **Multi-Threaded PLE `mmap` Gather (`ple_mmap_gather_cpu`):**
+  - Added a fork-safe persistent 16-thread C++ worker pool for prefill batches (`num_rows > 512`, bypassing vLLM's `OMP_NUM_THREADS=1`), cutting warm 8K PLE gather from **`35 ms → ~2 ms`**.
+- **Verified Benchmarks (`v0.6.0`, 1× R9700, compiled + HIP graphs + `incoai` DFlash2 `k=7`, `mb=8192`):**
+  - **8K Prefill (0% KV hit, warm PLE):** **`8,046 tok/s`** (`1,018.2 ms` best / `1,018.8 ms` median, **`+56.5%` vs `v0.5.0`**; pure GPU forward **`998.7 ms`** vs `1,440.4 ms` in `v0.5.0`).
+  - **16K Prefill (0% KV hit, warm PLE):** **`7,068 tok/s`** (`2,318.2 ms` best / `2,318.5 ms` median, **`+32.6%` vs `v0.5.0`**).
+  - **Exact 16,378-tok BF16 KLD:** **`0.02333`** (`Top-1 = 94.81%`, `longctx_24k = 0.02249` — 11.7% better than Official FP8 `0.02642`).
+  - **Decode (`incoai` DFlash2 `k=7`):** Chat (`T=0.7`) **`204–213` mean / `265–286` peak**, Thinking (`T=1.0`) **`150–166` mean / `241–263` peak**, Greedy (`T=0.0`) **`223–227` mean / `288–289` peak tok/s**; **`256/256` exact greedy determinism**; **`64/64` exact prefix-cache GDN parity**.
+
 ## v0.5.0 (2026-12-10)
 
 **Massive R9700 decode & prefill squeeze (`18.65 ms/step`, up to `316.7 tok/s` peak Greedy / `237.0 tok/s` peak Chat, `5,140–5,331 tok/s` default 16-bit prefill, `5,842 tok/s` opt-in fast prefill, `0.02203` exact 16.4K KLD), full zero-subsetting LiveCodeBench v6 (`n=454`) beating Official FP8 (`56.39%` vs `56.17%`), and Beta NVIDIA Blackwell `sm_120` CUDA EXL3 support (RTX 5090 32 GB ready):**

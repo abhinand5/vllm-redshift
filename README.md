@@ -19,14 +19,14 @@ Upstream vLLM routinely launches new architectures only for NVIDIA Hopper/Blackw
 
 All numbers on 1× Radeon AI PRO R9700 (32 GB).
 
-| | **[Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md)** · `v0.5.0` | **[Inkling-2-Mini](docs/models/inkling-2-mini.md)** · `v0.5.1` |
+| | **[Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md)** · `v0.6.0` | **[Inkling-2-Mini](docs/models/inkling-2-mini.md)** · `v0.5.1` |
 |---|---|---|
 | **Model** | 35B MoE, 3B active · vision | 26B MoE, 3.5B active · vision |
 | **Weights** | [`RedShift-6bpw`](https://huggingface.co/abhinand/Qwen4-35B-A3B-RedShift-6bpw), `22.3 GiB` GPU (W8A16) · `26.0 GiB` pure BF16 dense | [Official checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini) as shipped, 20 GiB |
-| **Quality** | KLD **`0.0220`** W8A16 (`0.0195` pure BF16) — beats Official FP8 (`0.0264`) · **LiveCodeBench v6 `56.39%`** (> Official FP8 `56.17%`) | Unchanged (no requantization) |
+| **Quality** | KLD **`0.0233`** (`94.81%` Top-1) — beats Official FP8 (`0.0264`) · `0.0195` pure BF16 · **LiveCodeBench v6 `56.39%`** (> Official FP8 `56.17%`) | Unchanged (no requantization) |
 | **Context** | 262K + vision · 512K text · 4 × 192K | 192K × 2 requests |
-| **Decode** | **`197` mean / `237` peak Chat · `317` peak Greedy** (`156–178` Thinking) · `145` no-spec on Blackwell `sm_120` (Beta) | 92–137 tok/s at `T=1.0` |
-| **Prefill** | **`5,140–5,331 tok/s`** default 16-bit acts · **`5,842 tok/s`** opt-in `FAST_PREFILL=1` | 3,700–4,600 tok/s (4K–64K) |
+| **Decode** | **`204–213` mean / `286` peak Chat · `289` peak Greedy** (`150–166` Thinking) · `145` no-spec on Blackwell `sm_120` (Beta) | 92–137 tok/s at `T=1.0` |
+| **Prefill** | **`8,046 tok/s`** (8K) / **`7,068 tok/s`** (16K) native RDNA4 `i8a8` WMMA (`+56.5%` vs `v0.5.0`) | 3,700–4,600 tok/s (4K–64K) |
 | **Spec decode** | DFlash2 `k=7` (`incoai` / `RadixArk`), lossless (MTP-3 fallback) | DSpark `k=7`, output-exact |
 | **GPUs** | 1× AMD R9700 (`gfx1201`) · **NVIDIA Blackwell `sm_120` / RTX 5090 (Beta)** | 1× AMD R9700 (`gfx1201`) |
 | **More** | [Guide](docs/models/qwen4-35b-a3b.md) · [Changelog](models/qwen4-35b-a3b/CHANGELOG.md) | [Guide](docs/models/inkling-2-mini.md) · [Changelog](models/inkling2-mini/CHANGELOG.md) |
@@ -37,13 +37,13 @@ Both models ship native reasoning parsers, OpenAI tool calling and vision, and i
 
 ### Qwen4-35B-A3B
 
-On a 32 GB card you normally choose between a 3–4 bit GGUF (worse tool calling, no vision) and short context. `v0.5.0` delivers near-BF16 quality that beats Official FP8 on full LiveCodeBench v6, **5.1K–5.8K tok/s prefill**, and **up to 317 tok/s decode** inside vLLM:
+On a 32 GB card you normally choose between a 3–4 bit GGUF (worse tool calling, no vision) and short context. `v0.6.0` delivers near-BF16 quality that beats Official FP8 on full LiveCodeBench v6, **8,046 tok/s 8K / 7,068 tok/s 16K prefill**, and **up to 289 tok/s decode** inside vLLM:
 
-- **Beats Official FP8 in a 32 GB footprint.** Routed experts use 5–6 bit EXL3; dense/attention/shared/`lm_head`/HC weights run in Group-128 INT8 **W8A16** with 16-bit activations by default (**`0.02203` exact KLD** vs BF16 — 16.5% better than Official FP8 `0.0264`; set `VLLM_QWEN4_W8A16=0` for pure BF16 dense at **`0.01950` KLD**). On full zero-subsetting **LiveCodeBench v6 (`n=454`)**, `RedShift-6bpw` scores **`56.39%` (`256/454`)**, beating **Official FP8 (`56.17%`, `255/454`)** vs **BF16 (`57.71%`, `262/454`)**.
-- **Pure RDNA4 HIP & WMMA kernels (`18.65 ms/step`, `5.1K–5.8K` prefill).** Zero `exllamav3` at runtime: 1-launch persistent HyperConnections, router, shared-expert+reduce, and W8A16 linear kernels; fused FP16-WMMA M=256 EXL3 MoE prefill; native RDNA4 WMMA QSA sparse prefill (`4.1–5.3×` faster); row-major fused GDN prefill conv+L2norm (`6.35×` faster) + `rms_norm_gated` (`11.7×` faster) + exact 1K GDN sub-chunking. Source: `csrc/qwen4_exp/exl3_moe_rdna4.cu` in the [model patch](models/qwen4-35b-a3b/patches/model/0201-qwen4-amd-gfx1201-exl3-ple-mtp-dflash2.patch).
+- **Beats Official FP8 in a 32 GB footprint.** Routed experts use 5–6 bit EXL3; dense/attention/shared/`lm_head`/HC weights run in Group-128 INT8 **W8A16** decode + Group-128 **`i8a8` WMMA** prefill with lossless BF16 `HC.up`, `shared_expert`, and QSA `0..2048` (**`0.02333` exact KLD / `94.81%` Top-1** vs BF16 — 11.7% better than Official FP8 `0.0264`; set `VLLM_QWEN4_W8A16=0` for pure BF16 dense at **`0.01950` KLD**). On full zero-subsetting **LiveCodeBench v6 (`n=454`)**, `RedShift-6bpw` scores **`56.39%` (`256/454`)**, beating **Official FP8 (`56.17%`, `255/454`)** vs **BF16 (`57.71%`, `262/454`)**.
+- **Pure RDNA4 HIP & `i8a8` WMMA kernels (`8,046 tok/s` 8K prefill, `18.65 ms/step` decode).** Zero `exllamav3` at runtime: Group-128 `i8a8` WMMA EXL3 MoE & Direct-B dense prefill; fused `hc_combine_norm_quant` + lossless W8A16 `hc_up_gate_mix`; QSA v7 `BKV=64` FP8 sparse + zero-spill `D_SPLIT=2` BF16 dense; 1-launch RDNA4 BF16 WMMA chunked GDN with native prefix-cache checkpoints (`64/64` exact parity); 1-launch persistent decode kernels; and a 16-thread `ple_mmap_gather_cpu` pool. Source: `csrc/qwen4_exp/exl3_moe_rdna4.cu` in the [model patch](models/qwen4-35b-a3b/patches/model/0201-qwen4-amd-gfx1201-exl3-ple-mtp-dflash2.patch).
 - **NVIDIA Blackwell `sm_120` / RTX 5090 support (Beta).** Native Warp32 CUDA EXL3 QTIP (`mul1`, `K ∈ {4, 5, 6}`) fused MoE kernels (`csrc/qwen4_exp/exl3_moe_cuda.cu`, `0.95 ms` for 40 MoE layers at `M=1`, `cos=0.999988`) + host-pinned `embed_tokens`. Validated on RTX PRO 6000 Blackwell (`sm_120`) under a strict 32 GB RTX 5090 budget (`26.68 GiB` reserved / `27.18 GiB` peak, `144.5 tok/s` single-stream greedy without spec decode). Currently **Beta** pending live RTX 5090 testing.
-- **Zero-copy host-RAM `embed_tokens` + NVMe-offloaded PLE.** Input embeddings stay in pinned host RAM (`+0.96 GiB` VRAM free, `0.00000` KLD) and the 19.1 GiB PLE table streams from NVMe via `mmap` + `posix_fadvise`.
-- **Opt-in speed toggles.** Default is 16-bit activations (`0.02203` KLD, `5,140–5,331 tok/s` prefill). Add `VLLM_QWEN4_FAST_PREFILL=1` for **`5,842 tok/s`** prefill (`0.03248` KLD), `VLLM_QWEN4_DFLASH_W4_LM_HEAD=1` for a 4-bit (~262 MiB) DFlash2 draft `lm_head`, or `VLLM_QWEN4_W8A16=0` for pure BF16 dense (`0.01950` KLD).
+- **Zero-copy host-RAM `embed_tokens` + 16-thread NVMe-offloaded PLE.** Input embeddings stay in pinned host RAM (`+0.96 GiB` VRAM free, `0.00000` KLD) and the 19.1 GiB PLE table streams from NVMe via a 16-thread `mmap` + `posix_fadvise` pool (`~2 ms` warm 8K gather).
+- **Opt-in precision & speed toggles.** Default is `v0.6.0` (`0.02333` KLD, `94.81%` Top-1, `8,046 tok/s` 8K prefill). Add `VLLM_QWEN4_DENSE_I8A8=0 VLLM_QWEN4_QSA_FP8_PREFILL=0` for 16-bit W8A16 prefill (`0.02203` KLD), `VLLM_QWEN4_W8A16=0` for pure BF16 dense (`0.01950` KLD), or `VLLM_QWEN4_DFLASH_W4_LM_HEAD=1` for a 4-bit (~262 MiB) DFlash2 draft `lm_head`.
 - **NVFP4 KV cache + lossless speculative decoding.** Native RDNA4 QAT NVFP4 KV reaches 512K context or 4 streams at 192K; DFlash2 `k=7` (`incoai/Qwen4-35B-A3B-DFlash2` or `RadixArk/Qwen4-35B-A3B-Dflash2`) drafts losslessly (MTP-3 fallback built in).
 
 <details>
@@ -93,11 +93,8 @@ git clone --recursive https://github.com/abhinand5/vllm-redshift && cd vllm-reds
 ```bash
 scripts/build-image.sh qwen4-35b-a3b   # or IMAGE=ghcr.io/abhinand5/vllm-redshift:qwen4-35b-a3b
 
-# default (v0.5.0 W8A16, 16-bit acts): 262K + vision, 0.0220 KLD, 5.1K–5.3K prefill, up to 317 tok/s decode
+# default (v0.6.0 RDNA4 i8a8 WMMA prefill + W8A16 decode): 262K + vision, 0.0233 KLD (94.81% Top-1), 8,046 tok/s 8K prefill
 MODEL_DIR=~/models/Qwen4-35B-A3B-RedShift-6bpw scripts/serve.sh qwen4-35b-a3b
-
-# opt-in fast prefill (5.8K tok/s prefill, 0.0325 KLD):
-VLLM_QWEN4_FAST_PREFILL=1 MODEL_DIR=~/models/Qwen4-35B-A3B-RedShift-6bpw scripts/serve.sh qwen4-35b-a3b
 
 # pure BF16 dense mode (0.0195 KLD lossless):
 VLLM_QWEN4_W8A16=0 MODEL_DIR=~/models/Qwen4-35B-A3B-RedShift-6bpw scripts/serve.sh qwen4-35b-a3b

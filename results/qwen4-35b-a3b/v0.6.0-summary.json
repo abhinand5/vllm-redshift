@@ -1,0 +1,50 @@
+{
+  "version": "0.6.0",
+  "date": "2026-12-10",
+  "model": "Abhinand/Qwen4-35B-A3B-RedShift-6bpw",
+  "r9700_gfx1201": {
+    "config": {
+      "w8a16": true,
+      "dense_i8a8": true,
+      "qsa_fp8_prefill": true,
+      "gdn_wmma": true,
+      "hc_fused": true,
+      "host_embed": true,
+      "kv_cache_dtype": "fp8",
+      "max_num_batched_tokens": 8192,
+      "dflash2_model": "incoai/Qwen4-35B-A3B-DFlash2",
+      "num_speculative_tokens": 7,
+      "enforce_eager": false
+    },
+    "kld_16378_vs_bf16": {
+      "mean_kld": 0.02333,
+      "top1_pct": 94.81,
+      "prose_wikitext": 0.03201,
+      "prose_top1_pct": 92.55,
+      "code_stack": 0.01745,
+      "code_top1_pct": 96.43,
+      "reasoning_math": 0.02137,
+      "reasoning_top1_pct": 96.80,
+      "longctx_24k": 0.02249,
+      "longctx_top1_pct": 93.46
+    },
+    "prefill_tok_s": {
+      "8k_warm_ple_0kv_best": 8045.8,
+      "8k_warm_ple_0kv_median": 8040.5,
+      "8k_warm_ple_0kv_ms": 1018.8,
+      "16k_warm_ple_0kv_best": 7067.5,
+      "16k_warm_ple_0kv_median": 7066.6,
+      "16k_warm_ple_0kv_ms": 2318.5,
+      "8k_pure_gpu_model_fwd_ms": 998.7,
+      "8k_cold_nvme_unseen_random_ple_tok_s": 5282.8,
+      "16k_cold_nvme_unseen_random_ple_tok_s": 5740.8
+    },
+    "decode_tok_s": {
+      "chat_T0.7": {"mean": 204.0, "peak": 264.6, "math": 264.6, "code": 193.3, "code_edit": 221.0, "json": 247.9, "prose": 93.4},
+      "thinking_T1.0": {"mean": 149.8, "peak": 241.3, "math": 241.3, "code": 115.1, "code_edit": 126.6, "json": 156.4, "prose": 109.5},
+      "greedy_T0.0": {"mean": 223.4, "peak": 287.6, "math": 287.6, "code": 225.6, "code_edit": 236.2, "json": 266.6, "prose": 101.1},
+      "greedy_deterministic_256_tok": true,
+      "prefix_cache_gdn_checkpoint_parity_64_tok": true
+    }
+  }
+}

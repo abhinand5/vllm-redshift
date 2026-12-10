@@ -2,7 +2,7 @@
 
 How to run [`Abhinand/Qwen4-35B-A3B-RedShift-6bpw`](https://huggingface.co/Abhinand/Qwen4-35B-A3B-RedShift-6bpw) on one
 AMD Radeon AI PRO R9700 (`gfx1201`, RDNA4, 32 GiB) or NVIDIA Blackwell (`sm_120`, Beta — RTX 5090 / RTX PRO 6000), what
-the defaults are, and what every switch costs. Numbers below include the `v0.5.0` R9700 decode & prefill squeeze, the
+the defaults are, and what every switch costs. Numbers below include the `v0.6.0` RDNA4 `i8a8` WMMA prefill stack (`8,046 tok/s` 8K / `7,068 tok/s` 16K), the `v0.5.0` R9700 decode squeeze, the
 16,378-token exact BF16 reference KLD suite, full zero-subsetting LiveCodeBench v6 (`n=454`), and Blackwell `sm_120`
 32 GB validation; per-version history is in [`models/qwen4-35b-a3b/CHANGELOG.md`](../../models/qwen4-35b-a3b/CHANGELOG.md).
 
@@ -25,22 +25,26 @@ GPU checkpoint to **~6.1 bpw** (`6.095 bpw` core GPU / `6.152 bpw` with FP8 MTP)
 | All GPU weights (text + BF16 vision + FP8 MTP) | `36.343B` | `26.03 GiB` | `6.152 bpw` |
 | Full checkpoint (all GPU weights + offloaded FP8 PLE) | `56.823B` | `45.10 GiB` | `6.818 bpw` |
 
-## What's new in `v0.5.0` (1× R9700 + Beta Blackwell `sm_120`)
+## What's new in `v0.6.0` (1× R9700 `i8a8` WMMA Prefill Stack + Beta Blackwell `sm_120`)
 
 ### 1× AMD Radeon AI PRO R9700 (`gfx1201`, 32 GB) — Compiled + HIP Graphs + `incoai` DFlash2 (`mb=8192`)
 
-`v0.5.0` defaults to Group-128 INT8 **W8A16** on dense/GDN/QSA/HC/shared/`lm_head` with 16-bit activations (`VLLM_QWEN4_W8A16=1`), 1-launch persistent decode kernels (`18.65 ms/step`), and native RDNA4 WMMA/HIP prefill kernels (`qsa_sparse_fp8_v4_rdna4`, `moe_forward_prefill_wmma_m256`, `gdn_prefill_conv_qkv_rdna4`, `rms_norm_gated_128_rdna4`, `hc_combine_norm_prefill_rdna4`, exact 1K GDN sub-chunking):
+`v0.6.0` adds a full native RDNA4 `i8a8` WMMA prefill stack on top of `v0.5.0`'s W8A16 1-launch decode kernels: Group-128 `i8a8` WMMA EXL3 MoE (`moe_forward_prefill_i8a8_m256`), 4-warp Direct-B double-buffered Group-128 `i8a8` dense (`w8a8_i8_g128_bm64_kernel`), fused `hc_combine_norm_quant_prefill_rdna4` + lossless W8A16 `hc_up_gate_mix_i8a8_coal_kernel`, QSA v7 `BKV=64` FP8 sparse + zero-spill `D_SPLIT=2` BF16 dense causal, 1-launch RDNA4 BF16 WMMA chunked GDN with native prefix-cache checkpoints (`rdna4_gdn_wmma_chunked`), and a 16-thread `ple_mmap_gather_cpu` pool:
 
-| Metric (`v0.5.0`, 1× R9700, `mb=8192`) | **`v0.5.0` Default (W8A16, 16-bit acts)** | **`v0.5.0` `VLLM_QWEN4_FAST_PREFILL=1`** | `v0.4.0` Pure BF16 (`VLLM_QWEN4_W8A16=0`) |
+| Metric (1× R9700, `mb=8192`, `incoai` DFlash2 `k=7`) | **`v0.6.0` Default (`i8a8` prefill + W8A16 decode)** | `v0.5.0` Default (W8A16, 16-bit acts) | `v0.4.0` Pure BF16 (`VLLM_QWEN4_W8A16=0`) |
 |---|---:|---:|---:|
-| Exact 16,378-tok KLD vs BF16 | **`0.02203`** *(16.5% < Official FP8 `0.0264`)* | `0.03248` | **`0.01950`** |
-| Top-1 Agreement vs BF16 | **`94.82%`** | `93.30%` | **`95.17%`** |
-| `longctx_24k` KLD | **`0.02159`** | `0.03528` | **`0.01878`** |
-| Decode — Chat (`T=0.7, top_p=0.80, pp=1.5`) | **`196.7` mean / `237.0` peak tok/s** | same | `158.7` / `202.2` tok/s |
-| Decode — Thinking (`T=1.0, top_p=0.95`) | **`155.9` mean / `177.5` peak tok/s** | same | `133.2` / `215.9` tok/s |
-| Decode — Greedy (`T=0.0`, deterministic `256/256`) | **`190.6` mean / `316.7` peak tok/s** | same | `145.7` / `252.7` tok/s |
-| Prefill — 8K / 16K (3-iter median, compiled + DFlash2) | **`5,140` / `5,331` tok/s** *(steady 8K `5,343`)* | **`5,842` / `5,792` tok/s** | `~2,770–3,031` tok/s |
-| Peak VRAM (32 GB R9700, DFlash2 + `mb=8192`) | `29.58 GiB` alloc / `29.99 GiB` reserved | same | `~30.5 GiB` (`mb=2048`) |
+| Exact 16,378-tok KLD vs BF16 | **`0.02333`** *(11.7% < Official FP8 `0.0264`)* | `0.02203` | **`0.01950`** |
+| Top-1 Agreement vs BF16 | **`94.81%`** | `94.82%` | **`95.17%`** |
+| `longctx_24k` KLD | **`0.02249`** (`93.46%` Top-1) | `0.02159` | **`0.01878`** |
+| Prefill — 8K (compiled, 0% KV hit, warm PLE) | **`8,046 tok/s`** (`1,018 ms`, **`+56.5%`**) | `5,140 tok/s` (`1,593 ms`) | `~2,770–3,031 tok/s` |
+| Prefill — 16K (compiled, 0% KV hit, warm PLE) | **`7,068 tok/s`** (`2,318 ms`, **`+32.6%`**) | `5,331 tok/s` (`3,073 ms`) | `~2,770 tok/s` |
+| Pure GPU 8K Model Forward (eager profile) | **`998.7 ms`** (`8,203 tok/s`, **`1.44×`**) | `1,440.4 ms` | — |
+| Decode — Chat (`T=0.7, top_p=0.80, pp=1.5`) | **`204–213` mean / `265–286` peak tok/s** | `196.7` / `237.0` tok/s | `158.7` / `202.2` tok/s |
+| Decode — Thinking (`T=1.0, top_p=0.95`) | **`150–166` mean / `241–263` peak tok/s** | `155.9` / `177.5` tok/s | `133.2` / `215.9` tok/s |
+| Decode — Greedy (`T=0.0`, deterministic `256/256`) | **`223–227` mean / `288–289` peak tok/s** | `190.6` / `316.7` tok/s | `145.7` / `252.7` tok/s |
+| Prefix-Cache GDN Checkpoint Parity | **`64/64` exact greedy match** | — | — |
+
+*(Opt-out toggles: `VLLM_QWEN4_DENSE_I8A8=0`, `VLLM_QWEN4_QSA_FP8_PREFILL=0`, `VLLM_QWEN4_GDN_WMMA=0`, `VLLM_QWEN4_W8A16=0`.)*
 
 ### Full LiveCodeBench v6 (`2024-08-01..2025-05-01`, `n=454`, zero subsetting)
 
