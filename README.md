@@ -19,7 +19,7 @@ Upstream vLLM routinely launches new architectures only for NVIDIA Hopper/Blackw
 
 All numbers on 1× Radeon AI PRO R9700 (32 GB).
 
-| | **[Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md)** · `v0.6.0` | **[Inkling-2-Mini](docs/models/inkling-2-mini.md)** · `v0.5.1` |
+| | **[Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md)** · `v0.6.1` | **[Inkling-2-Mini](docs/models/inkling-2-mini.md)** · `v0.5.1` |
 |---|---|---|
 | **Model** | 35B MoE, 3B active · vision | 26B MoE, 3.5B active · vision |
 | **Weights** | [`RedShift-6bpw`](https://huggingface.co/abhinand/Qwen4-35B-A3B-RedShift-6bpw), `22.3 GiB` GPU (W8A16) · `26.0 GiB` pure BF16 dense | [Official checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini) as shipped, 20 GiB |

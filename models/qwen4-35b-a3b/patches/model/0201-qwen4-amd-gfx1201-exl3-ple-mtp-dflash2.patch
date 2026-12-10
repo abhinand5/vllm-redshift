@@ -1,5 +1,5 @@
 redshift patch: model/0201-qwen4-amd-gfx1201-exl3-ple-mtp-dflash2.patch
-cut from: ad1d7b4053..96bdc786cc -- CMakeLists.txt setup.py csrc/qwen4_exp vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py vllm/model_executor/models/config.py vllm/models/qwen4_exp
+cut from: ad1d7b4053..1d51e6dcb6 -- CMakeLists.txt setup.py csrc/qwen4_exp vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py vllm/model_executor/models/config.py vllm/models/qwen4_exp
 commits:
   7854829f13 Abhinand B: [Qwen4][RDNA4] Add native EXL3 MoE HIP kernels, mmap disk-offload PLE, MTP PP=1 sharing, and DFlash2 taps
   8d77c4f087 Abhinand B: [Qwen4][RDNA4] Add 16 KB LDS grouped-expert EXL3 verify kernels (M=3..32) and halve prefill scratch VRAM
@@ -9,6 +9,7 @@ commits:
   4e4bc2a511 Abhinand B: qwen4: v0.5.0 R9700 W8A16+1-launch decode + 5.3K-5.8K prefill + Blackwell sm_120 CUDA EXL3 (beta)
   ffb45cc3d6 Abhinand B: qwen4 rdna4: remove unused num_g32 in w4a16_u4_asym_g32_wmma_kernel (-Werror)
   96bdc786cc Abhinand B: qwen4 rdna4: v0.6.0 i8a8 WMMA MoE+dense prefill, QSA v7 BKV=64 + zero-spill dense, WMMA chunked GDN w/ checkpoints, fused HC quant, 16-thread PLE gather
+  1d51e6dcb6 Abhinand B: qwen4 rdna4: fix else->elif in GDN _forward_core so rdna4_gdn_wmma_chunked does not fall through to FLA
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
 index 67876e58aa..c77b41170e 100644
@@ -12253,7 +12254,7 @@ index bff1e988ff..2cf4a0600b 100644
  if _is_cuda():
      ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa2_C"))
 diff --git a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
-index a64993be8b..ea4927d5a0 100644
+index a64993be8b..46892053ab 100644
 --- a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
 +++ b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
 @@ -986,6 +986,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
@@ -12541,7 +12542,7 @@ index a64993be8b..ea4927d5a0 100644
 +                        core_attn_out_non_spec[:, s:e].copy_(sub_out)
 +                    last_recurrent_state = st
 +                    prefill_in_place = False
-+                else:
++                elif not _used_rdna4_wmma_gdn:
 +                    (
 +                        core_attn_out_non_spec,
 +                        last_recurrent_state,

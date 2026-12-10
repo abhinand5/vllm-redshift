@@ -1,5 +1,5 @@
 redshift patch: core/0103-spec-decode-dflash-and-eagle-vram-sharing.patch
-cut from: ad1d7b4053..96bdc786cc -- vllm/config/speculative.py vllm/model_executor/layers/quantization/online/lm_head.py vllm/model_executor/models/qwen3_dflash.py vllm/model_executor/models/qwen3_dflash2.py vllm/v1/worker/gpu/spec_decode/dflash/config.py vllm/v1/worker/gpu/spec_decode/dflash/utils.py vllm/v1/worker/gpu/spec_decode/eagle/utils.py
+cut from: ad1d7b4053..1d51e6dcb6 -- vllm/config/speculative.py vllm/model_executor/layers/quantization/online/lm_head.py vllm/model_executor/models/qwen3_dflash.py vllm/model_executor/models/qwen3_dflash2.py vllm/v1/worker/gpu/spec_decode/dflash/config.py vllm/v1/worker/gpu/spec_decode/dflash/utils.py vllm/v1/worker/gpu/spec_decode/eagle/utils.py
 commits:
   3b9a9b9916 Abhinand B: [SpecDecode] Reclaim duplicate DFlash/Eagle embed+lm_head VRAM at PP=1 and enable FP8 draft lm_head on DFlash
   c2e73ba33c Abhinand B: qwen4 rdna4: fused MoE block kernels + fp8_per_tensor draft lm_head + kv empty_cache

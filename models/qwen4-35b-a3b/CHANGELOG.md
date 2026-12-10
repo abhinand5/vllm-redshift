@@ -1,5 +1,12 @@
 # Changelog — qwen4-35b-a3b
 
+## v0.6.1 (2026-12-10)
+
+**Hotfix for non-checkpointed GDN prefill fallback OOM (`qwen_gdn_linear_attn.py`):**
+
+- Fixed an `else:` → `elif not _used_rdna4_wmma_gdn:` control-flow bug in `_forward_core` (`vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py`) where non-checkpointed prefill batches (e.g., concurrent requests, mixed decode+prefill, or chunks not crossing a 1088-token checkpoint boundary) ran `rdna4_gdn_wmma_chunked` and then fell through into `fla_chunk_gated_delta_rule` a second time, allocating ~400+ MiB of duplicate FLA intermediates and risking OOM under 262K + Vision + DFlash2 VRAM budgets.
+- Verified with exact 16,378-token BF16 KLD (`0.02352`, `94.65%` Top-1), mixed decode + 6.7K prefill (`7,213 tok/s`), and 2× concurrent 16K/26K requests (`42,970` tokens in `5.63 s` = `7,627 tok/s` aggregate, zero OOM).
+
 ## v0.6.0 (2026-12-10)
 
 **RDNA4 `i8a8` WMMA prefill stack — `8,046 tok/s` 8K prefill (`+56.5%` vs `v0.5.0`) and `7,068 tok/s` 16K prefill (`+32.6%`) on 1× R9700 (`gfx1201`) with `0.02333` exact 16.4K KLD (`94.81%` Top-1 — still 11.7% better than Official FP8 `0.0264`), `64/64` prefix-cache GDN checkpoint parity, `256/256` greedy determinism, and zero decode regression:**

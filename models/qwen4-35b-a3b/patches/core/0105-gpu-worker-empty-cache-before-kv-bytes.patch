@@ -1,5 +1,5 @@
 redshift patch: core/0105-gpu-worker-empty-cache-before-kv-bytes.patch
-cut from: ad1d7b4053..96bdc786cc -- vllm/v1/worker/gpu_worker.py
+cut from: ad1d7b4053..1d51e6dcb6 -- vllm/v1/worker/gpu_worker.py
 commits:
   c2e73ba33c Abhinand B: qwen4 rdna4: fused MoE block kernels + fp8_per_tensor draft lm_head + kv empty_cache
 
