@@ -1,5 +1,5 @@
 redshift patch: model/0201-qwen4-amd-gfx1201-exl3-ple-mtp-dflash2.patch
-cut from: ad1d7b4053..4e4bc2a511 -- CMakeLists.txt setup.py csrc/qwen4_exp vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py vllm/model_executor/models/config.py vllm/models/qwen4_exp
+cut from: ad1d7b4053..ffb45cc3d6 -- CMakeLists.txt setup.py csrc/qwen4_exp vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py vllm/model_executor/models/config.py vllm/models/qwen4_exp
 commits:
   7854829f13 Abhinand B: [Qwen4][RDNA4] Add native EXL3 MoE HIP kernels, mmap disk-offload PLE, MTP PP=1 sharing, and DFlash2 taps
   8d77c4f087 Abhinand B: [Qwen4][RDNA4] Add 16 KB LDS grouped-expert EXL3 verify kernels (M=3..32) and halve prefill scratch VRAM
@@ -7,6 +7,7 @@ commits:
   c2e73ba33c Abhinand B: qwen4 rdna4: fused MoE block kernels + fp8_per_tensor draft lm_head + kv empty_cache
   65c73845f1 Abhinand B: qwen4: v0.4.0 K=4 EXL3, BF16 WMMA prefill, RDNA4 QSA prefill, UVA host embed, VLLM_QWEN4_FP8_FAST toggle
   4e4bc2a511 Abhinand B: qwen4: v0.5.0 R9700 W8A16+1-launch decode + 5.3K-5.8K prefill + Blackwell sm_120 CUDA EXL3 (beta)
+  ffb45cc3d6 Abhinand B: qwen4 rdna4: remove unused num_g32 in w4a16_u4_asym_g32_wmma_kernel (-Werror)
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
 index 67876e58aa..c77b41170e 100644
@@ -1272,10 +1273,10 @@ index 0000000000..112687b4f9
 +}
 diff --git a/csrc/qwen4_exp/exl3_moe_rdna4.cu b/csrc/qwen4_exp/exl3_moe_rdna4.cu
 new file mode 100644
-index 0000000000..69252c3125
+index 0000000000..eb3217d991
 --- /dev/null
 +++ b/csrc/qwen4_exp/exl3_moe_rdna4.cu
-@@ -0,0 +1,8888 @@
+@@ -0,0 +1,8887 @@
 +// SPDX-License-Identifier: Apache-2.0
 +// Native RDNA4 (gfx1201) EXL3 QTIP (mul1 codebook, K in {5, 6}) Fused-MoE HIP kernels
 +// and zero-syscall mmap PLE host gather for vllm-redshift stacked
@@ -7837,7 +7838,6 @@ index 0000000000..69252c3125
 +    const int nt = blockIdx.x * WAVES_N + wave_id;
 +    const int n_tiles = N >> 4;
 +    const int k4_tiles = K >> 6;
-+    const int num_g32 = K >> 5;
 +    const int num_blk128 = K >> 7;
 +    const int n_row = nt * 16 + lane_r;
 +    const bool valid_nt = (nt < n_tiles);

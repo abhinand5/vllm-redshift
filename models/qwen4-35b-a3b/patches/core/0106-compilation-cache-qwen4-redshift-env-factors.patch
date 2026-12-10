@@ -1,5 +1,5 @@
 redshift patch: core/0106-compilation-cache-qwen4-redshift-env-factors.patch
-cut from: ad1d7b4053..4e4bc2a511 -- vllm/compilation/caching.py
+cut from: ad1d7b4053..ffb45cc3d6 -- vllm/compilation/caching.py
 commits:
   65c73845f1 Abhinand B: qwen4: v0.4.0 K=4 EXL3, BF16 WMMA prefill, RDNA4 QSA prefill, UVA host embed, VLLM_QWEN4_FP8_FAST toggle
   4e4bc2a511 Abhinand B: qwen4: v0.5.0 R9700 W8A16+1-launch decode + 5.3K-5.8K prefill + Blackwell sm_120 CUDA EXL3 (beta)
