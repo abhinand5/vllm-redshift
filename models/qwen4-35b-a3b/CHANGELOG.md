@@ -1,5 +1,31 @@
 # Changelog — qwen4-35b-a3b
 
+## v0.5.0 (2026-12-10)
+
+**Massive R9700 decode & prefill squeeze (`18.65 ms/step`, up to `316.7 tok/s` peak Greedy / `237.0 tok/s` peak Chat, `5,140–5,331 tok/s` default 16-bit prefill, `5,842 tok/s` opt-in fast prefill, `0.02203` exact 16.4K KLD), full zero-subsetting LiveCodeBench v6 (`n=454`) beating Official FP8 (`56.39%` vs `56.17%`), and Beta NVIDIA Blackwell `sm_120` CUDA EXL3 support (RTX 5090 32 GB ready):**
+
+- **R9700 Decode Squeeze (`23.93 ms → 18.65 ms/step` median, `17.93 ms` min):**
+  - **Group-128 INT8 W8A16 BF16-WMMA (`VLLM_QWEN4_W8A16=1`, default ON):** Quantizes dense GDN, QSA, HyperConnection, shared expert, `lm_head`, and DFlash2 draft layers online to Group-128 INT8 weights while keeping all activations in 16-bit BF16 (`40–43 dB` SQNR, **`0.02203`** exact 16,378-token KLD — still **16.5% better than Official FP8's `0.0264`**). Cuts dense weight bandwidth in half and frees `>3 GiB` VRAM (`22.31 GiB` loaded weights). Set `VLLM_QWEN4_W8A16=0` to revert to pure BF16 dense (`0.01950` KLD).
+  - **1-Launch Persistent RDNA4 Decode Kernels (`csrc/qwen4_exp/exl3_moe_rdna4.cu`):** Fused 1-launch HyperConnections (`hc_persistent_1launch_rdna4`), 1-launch BF16 WMMA router+softmax+topk+group (`router_bf16_wmma_1launch`), 1-launch W8A16 shared expert + top-K reduce (`shared_expert_persistent_1launch_rdna4`), 1-launch W8A16 linear (`w8a16_wmma_1launch`), fused GDN `in_proj_qkvz + in_proj_ba`, and native RDNA4 GDN MTP conv/post-conv kernels.
+  - **DFlash2 Upgrades:** Auto-detects `incoai/Qwen4-35B-A3B-DFlash2` (`~/models/Qwen4-35B-A3B-DFlash2-incoai`) or `RadixArk/Qwen4-35B-A3B-Dflash2`, applies W8A16 to the 5 draft layers (`0.0000` target KLD cost), and adds opt-in 4-bit (`~262 MiB` asym Group-32 INT4) draft `lm_head` (`VLLM_QWEN4_DFLASH_W4_LM_HEAD=1`).
+- **R9700 Prefill Squeeze (`2,207 tok/s → 5,140–5,331 tok/s` Default, `5,842 tok/s` Opt-In Fast Prefill — `2.4–2.65×` Faster!):**
+  - **Native RDNA4 WMMA Sparse QSA (`qsa_sparse_fp8_v4_rdna4`):** Fixed upstream RDNA4 bug where `get_cdna_version()` returns `0` (not `None`), silently disabling RDNA4 QSA fast paths. Added native dense-causal (`0..2047`) + sparse BF16-Q/FP8-KV WMMA (`4.1×` faster default lossless: `1,036 ms → 255 ms`) and opt-in FP8×FP8 WMMA (`5.3×` faster: `196 ms`).
+  - **FP16 WMMA M=256 EXL3 MoE Prefill (`moe_forward_prefill_wmma_m256`):** 512-thread 16-warp kernel sharing dequantized FP16 weight tiles across 256 M-rows (`2×` fewer EXL3 trellis dequants) + BF16 slot output (`-32%` MoE prefill: `921 ms → 631 ms`, `cos=0.999986`).
+  - **Native RDNA4 GDN Prefill Fusion + 1K Sub-Chunking:** Added row-major fused `gdn_prefill_conv_qkv_rdna4` (`6.35×` faster: `101.2 ms → 15.9 ms` for 30L, eliminating transposed `causal_conv1d_fn + fused_post_conv_prep`), `rms_norm_gated_128_rdna4` (`11.66×` faster: `118.5 ms → 10.2 ms`), `hc_combine_norm_prefill_rdna4` (`1.76×` faster: `107.4 ms → 61.1 ms`), and exact bit-for-bit 1K GDN FLA sub-chunking (`max_diff=0.00000`, `1.60×` faster via 64 MB MALL locality).
+  - **Opt-In `VLLM_QWEN4_FAST_PREFILL=1`:** Default stays 100% 16-bit prefill activations (`0.02203` KLD); opt-in `VLLM_QWEN4_FAST_PREFILL=1` enables FP8×FP8 WMMA sparse QSA past pos 2048 + dynamic per-tensor FP8 dense prefill GEMMs (`5,842 tok/s` 8K / `5,792 tok/s` 16K, `0.03248` KLD).
+- **NVIDIA Blackwell `sm_120` CUDA EXL3 Support — Beta (`csrc/qwen4_exp/exl3_moe_cuda.cu`, `vllm/models/qwen4_exp/nvidia/exl3_moe.py`):**
+  - Native Warp32 CUDA EXL3 QTIP (`mul1`, `K ∈ {4, 5, 6}`) decode/verify/reconstruct kernels (`__funnelshift_r`, PTX `dp4a`, Split-K=2 `M=1` at `23.7 µs/L = 0.95 ms` for 40L, grouped `M=3..64`, `cos=0.999988` vs BF16 reference) + `HostPinnedEmbeddingMethod` for 32 GB RTX 5090.
+  - Validated on RTX PRO 6000 Blackwell (`sm_120`) under an RTX 5090 32 GB VRAM budget (`23.56 GiB` weights, **`26.68 GiB` reserved / `27.18 GiB` peak**, **`144.5 tok/s`** single-stream greedy decode without spec decode). Marked **Beta** pending live RTX 5090 verification.
+- **Verified Benchmarks (`v0.5.0`):**
+  - **Full LiveCodeBench v6 (`2024-08-01..2025-05-01`, `n=454`, zero subsetting, PRO 6000, `T=0.6`):**
+    - BF16 Reference: `57.71%` (`262/454`) — Easy `94.55%`, Medium `68.09%`, Hard `30.54%`
+    - Official FP8: `56.17%` (`255/454`) — Easy `93.64%`, Medium `68.79%`, Hard `27.09%`
+    - **`RedShift-6bpw`:** **`56.39%` (`256/454`)** — Easy **`94.55%`**, Medium **`68.79%`**, Hard **`27.09%`** (**beats Official FP8** while fitting in 32 GB; highest score on newest `test6` split: `54.29%` vs `52.00%` FP8 / `51.43%` BF16).
+  - **1× R9700 Compiled + HIP Graphs + `incoai` DFlash2 (`mb=8192`):**
+    - Exact 16,378-tok KLD vs BF16: **`0.02203` (`Top-1 = 94.82%`)** default (`longctx_24k=0.02159`); `0.03248` (`93.30%`) with `VLLM_QWEN4_FAST_PREFILL=1`.
+    - Decode (5-domain official Qwen4 sampling): Thinking (`T=1.0`) **`155.9` mean / `177.5` peak**, Chat (`T=0.7`) **`196.7` mean / `237.0` peak**, Greedy (`T=0.0`) **`190.6` mean / `316.7` peak tok/s**; greedy determinism **`256/256` exact match**.
+    - Prefill (3-iter median): Default **`5,140 tok/s`** 8K (steady-state `5,343 tok/s`) / **`5,331 tok/s`** 16K; `VLLM_QWEN4_FAST_PREFILL=1` **`5,842 tok/s`** 8K / **`5,792 tok/s`** 16K. Peak VRAM: `29.58 GiB` allocated / `29.99 GiB` reserved.
+
 ## v0.4.0 (2026-12-08)
 
 **2× faster prefill, sharper lossless quality (`0.0195` KLD), `+0.96 GiB` freed VRAM by default, native `K=4` EXL3 readiness, and a single opt-in `VLLM_QWEN4_FP8_FAST=1` toggle (`3,344 tok/s` prefill, up to `282 tok/s` decode, `361K` FP8 KV pool):**

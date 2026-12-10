@@ -1,10 +1,10 @@
 # Qwen4-35B-A3B on vllm-redshift: user guide
 
 How to run [`Abhinand/Qwen4-35B-A3B-RedShift-6bpw`](https://huggingface.co/Abhinand/Qwen4-35B-A3B-RedShift-6bpw) on one
-AMD Radeon AI PRO R9700 (`gfx1201`, RDNA4, 32 GiB), what the defaults are, and what every switch costs. Numbers are
-from the final `v0.4.0` production AOT image (`scripts/release-check.sh`, Qwen4 recommended sampling benchmarks, and the
-16,378-token exact BF16 reference KLD suite); per-version history is in
-[`models/qwen4-35b-a3b/CHANGELOG.md`](../../models/qwen4-35b-a3b/CHANGELOG.md).
+AMD Radeon AI PRO R9700 (`gfx1201`, RDNA4, 32 GiB) or NVIDIA Blackwell (`sm_120`, Beta — RTX 5090 / RTX PRO 6000), what
+the defaults are, and what every switch costs. Numbers below include the `v0.5.0` R9700 decode & prefill squeeze, the
+16,378-token exact BF16 reference KLD suite, full zero-subsetting LiveCodeBench v6 (`n=454`), and Blackwell `sm_120`
+32 GB validation; per-version history is in [`models/qwen4-35b-a3b/CHANGELOG.md`](../../models/qwen4-35b-a3b/CHANGELOG.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../assets/qwen4-35b-a3b-r9700-dark.svg">
@@ -25,7 +25,41 @@ GPU checkpoint to **~6.1 bpw** (`6.095 bpw` core GPU / `6.152 bpw` with FP8 MTP)
 | All GPU weights (text + BF16 vision + FP8 MTP) | `36.343B` | `26.03 GiB` | `6.152 bpw` |
 | Full checkpoint (all GPU weights + offloaded FP8 PLE) | `56.823B` | `45.10 GiB` | `6.818 bpw` |
 
-## The default setup (`v0.4.0` — lossless)
+## What's new in `v0.5.0` (1× R9700 + Beta Blackwell `sm_120`)
+
+### 1× AMD Radeon AI PRO R9700 (`gfx1201`, 32 GB) — Compiled + HIP Graphs + `incoai` DFlash2 (`mb=8192`)
+
+`v0.5.0` defaults to Group-128 INT8 **W8A16** on dense/GDN/QSA/HC/shared/`lm_head` with 16-bit activations (`VLLM_QWEN4_W8A16=1`), 1-launch persistent decode kernels (`18.65 ms/step`), and native RDNA4 WMMA/HIP prefill kernels (`qsa_sparse_fp8_v4_rdna4`, `moe_forward_prefill_wmma_m256`, `gdn_prefill_conv_qkv_rdna4`, `rms_norm_gated_128_rdna4`, `hc_combine_norm_prefill_rdna4`, exact 1K GDN sub-chunking):
+
+| Metric (`v0.5.0`, 1× R9700, `mb=8192`) | **`v0.5.0` Default (W8A16, 16-bit acts)** | **`v0.5.0` `VLLM_QWEN4_FAST_PREFILL=1`** | `v0.4.0` Pure BF16 (`VLLM_QWEN4_W8A16=0`) |
+|---|---:|---:|---:|
+| Exact 16,378-tok KLD vs BF16 | **`0.02203`** *(16.5% < Official FP8 `0.0264`)* | `0.03248` | **`0.01950`** |
+| Top-1 Agreement vs BF16 | **`94.82%`** | `93.30%` | **`95.17%`** |
+| `longctx_24k` KLD | **`0.02159`** | `0.03528` | **`0.01878`** |
+| Decode — Chat (`T=0.7, top_p=0.80, pp=1.5`) | **`196.7` mean / `237.0` peak tok/s** | same | `158.7` / `202.2` tok/s |
+| Decode — Thinking (`T=1.0, top_p=0.95`) | **`155.9` mean / `177.5` peak tok/s** | same | `133.2` / `215.9` tok/s |
+| Decode — Greedy (`T=0.0`, deterministic `256/256`) | **`190.6` mean / `316.7` peak tok/s** | same | `145.7` / `252.7` tok/s |
+| Prefill — 8K / 16K (3-iter median, compiled + DFlash2) | **`5,140` / `5,331` tok/s** *(steady 8K `5,343`)* | **`5,842` / `5,792` tok/s** | `~2,770–3,031` tok/s |
+| Peak VRAM (32 GB R9700, DFlash2 + `mb=8192`) | `29.58 GiB` alloc / `29.99 GiB` reserved | same | `~30.5 GiB` (`mb=2048`) |
+
+### Full LiveCodeBench v6 (`2024-08-01..2025-05-01`, `n=454`, zero subsetting)
+
+Evaluated across all 454 official problems on RTX PRO 6000 Blackwell (`T=0.6`, identical serving flags and grading harness):
+
+| Model | Text GPU Weights | Overall `pass@1` | Easy (`n=110`) | Medium (`n=141`) | Hard (`n=203`) | `test6` (`n=175`, newest) | Truncated |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **BF16 Reference** | `~70 GiB` | `57.71%` (`262/454`) | `94.55%` (`104`) | `68.09%` (`96`) | `30.54%` (`62`) | `51.43%` (`90`) | `136` |
+| **Official FP8** | `~36 GiB` | `56.17%` (`255/454`) | `93.64%` (`103`) | `68.79%` (`97`) | `27.09%` (`55`) | `52.00%` (`91`) | `138` |
+| **`RedShift-6bpw`** | **`24.35 GiB`** (fits 32 GB) | **`56.39%` (`256/454`)** | **`94.55%` (`104`)** | **`68.79%` (`97`)** | **`27.09%` (`55`)** | **`54.29%` (`95`)** | **`133`** |
+
+### NVIDIA Blackwell `sm_120` / RTX 5090 32 GB Support (Beta)
+
+`v0.5.0` adds native Warp32 CUDA EXL3 QTIP (`mul1`, `K ∈ {4, 5, 6}`) kernels (`csrc/qwen4_exp/exl3_moe_cuda.cu`, `vllm/models/qwen4_exp/nvidia/exl3_moe.py`) using `__funnelshift_r`, PTX `dp4a.u32.u32`, Split-K=2 `M=1` (`23.7 µs/L` = `0.95 ms` for all 40 MoE layers), grouped `M=3..64` decode (`cos=0.999988` vs BF16 reference), and `HostPinnedEmbeddingMethod` (`VLLM_QWEN4_HOST_EMBED=1`).
+
+- **32 GB RTX 5090 budget check (validated on RTX PRO 6000 `sm_120` with `VLLM_QWEN4_HOST_EMBED=1`, `engram_config={"cpu_offload": true}`, `kv_cache_memory_bytes=3e9`, `max_model_len=32768`, full CUDA graphs):** `23.56 GiB` weights, **`26.68 GiB` reserved / `27.18 GiB` peak** (`>4.8 GiB` headroom on 32 GB), **`144.5 tok/s`** single-stream greedy decode without speculative decoding.
+- **Status: Beta** — validated on Blackwell `sm_120` (PRO 6000 under 32 GB budget); live RTX 5090 validation is next to promote out of Beta.
+
+## Previous `v0.4.0` baseline reference (pure BF16 dense, `VLLM_QWEN4_W8A16=0`)
 
 The default delivers a **`262,144`-token (`256K`) context stream with Vision + DFlash2** in 100% VRAM while beating
 our strict 16,378-token exact KLD gate (`≤ 0.02050` vs full BF16) at **`0.01950`**:

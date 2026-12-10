@@ -1,5 +1,5 @@
 redshift patch: core/0104-rocm-r9700-fp8-moe-e256-n512-config.patch
-cut from: ad1d7b4053..65c73845f1 -- vllm/model_executor/layers/fused_moe/configs
+cut from: ad1d7b4053..4e4bc2a511 -- vllm/model_executor/layers/fused_moe/configs
 commits:
   ed75b19119 Abhinand B: [ROCm][R9700] Add tuned FP8 MoE config for E=256, N=512
 

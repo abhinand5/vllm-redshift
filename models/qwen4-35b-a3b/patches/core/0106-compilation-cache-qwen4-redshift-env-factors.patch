@@ -1,13 +1,14 @@
 redshift patch: core/0106-compilation-cache-qwen4-redshift-env-factors.patch
-cut from: ad1d7b4053..65c73845f1 -- vllm/compilation/caching.py
+cut from: ad1d7b4053..4e4bc2a511 -- vllm/compilation/caching.py
 commits:
   65c73845f1 Abhinand B: qwen4: v0.4.0 K=4 EXL3, BF16 WMMA prefill, RDNA4 QSA prefill, UVA host embed, VLLM_QWEN4_FP8_FAST toggle
+  4e4bc2a511 Abhinand B: qwen4: v0.5.0 R9700 W8A16+1-launch decode + 5.3K-5.8K prefill + Blackwell sm_120 CUDA EXL3 (beta)
 
 diff --git a/vllm/compilation/caching.py b/vllm/compilation/caching.py
-index 0a915e9fd6..d7d5c70995 100644
+index 0a915e9fd6..976830604f 100644
 --- a/vllm/compilation/caching.py
 +++ b/vllm/compilation/caching.py
-@@ -436,6 +436,15 @@ def compute_env_and_config_hashes(
+@@ -436,6 +436,21 @@ def compute_env_and_config_hashes(
      stay in sync.
      """
      env_factors = envs.compile_factors()
@@ -16,6 +17,12 @@ index 0a915e9fd6..d7d5c70995 100644
 +        "VLLM_QWEN4_FP8_FAST",
 +        "VLLM_QWEN4_FP8_LM_HEAD",
 +        "VLLM_QWEN4_FP8_DENSE",
++        "VLLM_QWEN4_W8A16",
++        "VLLM_QWEN4_W8A16_MODE",
++        "VLLM_QWEN4_HC_FUSED",
++        "VLLM_QWEN4_DFLASH_W8A16",
++        "VLLM_QWEN4_DFLASH_W4_LM_HEAD",
++        "VLLM_QWEN4_FAST_PREFILL",
 +    ):
 +        _rs_val = os.environ.get(_rs_var)
 +        if _rs_val is not None:

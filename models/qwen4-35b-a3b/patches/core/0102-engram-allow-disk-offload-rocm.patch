@@ -1,5 +1,5 @@
 redshift patch: core/0102-engram-allow-disk-offload-rocm.patch
-cut from: ad1d7b4053..65c73845f1 -- vllm/config/engram.py
+cut from: ad1d7b4053..4e4bc2a511 -- vllm/config/engram.py
 commits:
   3a05d56d8d Abhinand B: [Engram] Allow disk_offload on ROCm platforms
 

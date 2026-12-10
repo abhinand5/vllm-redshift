@@ -1,0 +1,65 @@
+{
+  "version": "0.5.0",
+  "date": "2026-12-10",
+  "model": "Abhinand/Qwen4-35B-A3B-RedShift-6bpw",
+  "r9700_gfx1201": {
+    "config": {
+      "w8a16": true,
+      "hc_fused": true,
+      "host_embed": true,
+      "kv_cache_dtype": "fp8",
+      "max_num_batched_tokens": 8192,
+      "dflash2_model": "incoai/Qwen4-35B-A3B-DFlash2",
+      "num_speculative_tokens": 7,
+      "enforce_eager": false
+    },
+    "kld_16378_vs_bf16": {
+      "default_16bit_acts": {
+        "mean_kld": 0.02203,
+        "top1_pct": 94.82,
+        "prose_wikitext": 0.02896,
+        "code_stack": 0.01609,
+        "reasoning_math": 0.02148,
+        "longctx_24k": 0.02159
+      },
+      "opt_in_fast_prefill": {
+        "mean_kld": 0.03248,
+        "top1_pct": 93.30,
+        "prose_wikitext": 0.04300,
+        "code_stack": 0.02279,
+        "reasoning_math": 0.02886,
+        "longctx_24k": 0.03528
+      }
+    },
+    "decode_tok_s": {
+      "thinking_T1.0": {"mean": 155.9, "peak": 177.5, "math": 153.2, "code": 164.6, "code_edit": 177.5, "json": 142.9, "prose": 141.2},
+      "chat_T0.7": {"mean": 196.7, "peak": 237.0, "math": 237.0, "code": 199.2, "code_edit": 220.4, "json": 228.9, "prose": 97.9},
+      "greedy_T0.0": {"mean": 190.6, "peak": 316.7, "math": 316.7, "code": 147.9, "code_edit": 204.9, "json": 167.1, "prose": 116.4},
+      "greedy_deterministic_256_tok": true
+    },
+    "prefill_tok_s": {
+      "default_16bit_acts": {"8k_median": 5140.2, "8k_steady": 5343.1, "16k_median": 5330.6},
+      "opt_in_fast_prefill": {"8k_median": 5841.6, "16k_median": 5791.9}
+    },
+    "vram_gib": {"allocated_init": 28.31, "reserved_init": 29.26, "peak_allocated": 29.58, "peak_reserved": 29.99}
+  },
+  "blackwell_sm120_beta": {
+    "status": "beta",
+    "validated_on": "RTX PRO 6000 Blackwell (sm_120) under 32 GB RTX 5090 budget",
+    "weights_gib": 23.56,
+    "reserved_gib": 26.68,
+    "peak_gib": 27.18,
+    "single_stream_greedy_no_spec_tok_s": 144.5,
+    "unit_parity_cos_vs_bf16": 0.999988,
+    "moe_40L_ms": {"M1": 0.95, "M2": 1.45, "M8": 4.14, "M32": 12.60}
+  },
+  "livecodebench_v6_full_n454": {
+    "window": "2024-08-01..2025-05-01",
+    "n_problems": 454,
+    "temperature": 0.6,
+    "zero_subsetting": true,
+    "bf16": {"pass_at_1": 0.57709, "passed": 262, "easy": 0.94545, "medium": 0.68085, "hard": 0.30542, "test6": 0.51429, "truncated": 136},
+    "official_fp8": {"pass_at_1": 0.56167, "passed": 255, "easy": 0.93636, "medium": 0.68794, "hard": 0.27094, "test6": 0.52000, "truncated": 138},
+    "redshift_6bpw": {"pass_at_1": 0.56388, "passed": 256, "easy": 0.94545, "medium": 0.68794, "hard": 0.27094, "test6": 0.54286, "truncated": 133}
+  }
+}

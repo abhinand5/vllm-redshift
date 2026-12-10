@@ -1,9 +1,10 @@
 redshift patch: core/0103-spec-decode-dflash-and-eagle-vram-sharing.patch
-cut from: ad1d7b4053..65c73845f1 -- vllm/config/speculative.py vllm/model_executor/layers/quantization/online/lm_head.py vllm/model_executor/models/qwen3_dflash.py vllm/v1/worker/gpu/spec_decode/dflash/config.py vllm/v1/worker/gpu/spec_decode/dflash/utils.py vllm/v1/worker/gpu/spec_decode/eagle/utils.py
+cut from: ad1d7b4053..4e4bc2a511 -- vllm/config/speculative.py vllm/model_executor/layers/quantization/online/lm_head.py vllm/model_executor/models/qwen3_dflash.py vllm/model_executor/models/qwen3_dflash2.py vllm/v1/worker/gpu/spec_decode/dflash/config.py vllm/v1/worker/gpu/spec_decode/dflash/utils.py vllm/v1/worker/gpu/spec_decode/eagle/utils.py
 commits:
   3b9a9b9916 Abhinand B: [SpecDecode] Reclaim duplicate DFlash/Eagle embed+lm_head VRAM at PP=1 and enable FP8 draft lm_head on DFlash
   c2e73ba33c Abhinand B: qwen4 rdna4: fused MoE block kernels + fp8_per_tensor draft lm_head + kv empty_cache
   65c73845f1 Abhinand B: qwen4: v0.4.0 K=4 EXL3, BF16 WMMA prefill, RDNA4 QSA prefill, UVA host embed, VLLM_QWEN4_FP8_FAST toggle
+  4e4bc2a511 Abhinand B: qwen4: v0.5.0 R9700 W8A16+1-launch decode + 5.3K-5.8K prefill + Blackwell sm_120 CUDA EXL3 (beta)
 
 diff --git a/vllm/config/speculative.py b/vllm/config/speculative.py
 index ef8c22d516..33122c1075 100644
@@ -57,10 +58,28 @@ index 57bb87301e..b488896d92 100644
      """A ParallelLMHead holding this rank's shard of `lm_head`, quantized.
  
 diff --git a/vllm/model_executor/models/qwen3_dflash.py b/vllm/model_executor/models/qwen3_dflash.py
-index ed1e08a860..bfdf69d9da 100644
+index ed1e08a860..968e812fa2 100644
 --- a/vllm/model_executor/models/qwen3_dflash.py
 +++ b/vllm/model_executor/models/qwen3_dflash.py
-@@ -484,11 +484,19 @@ class DFlashQwen3Model(nn.Module):
+@@ -464,6 +464,17 @@ class DFlashQwen3Model(nn.Module):
+         self.config = speculative_config.draft_model_config.hf_config
+         self.vocab_size = self.config.vocab_size
+         self.quant_config = get_draft_quant_config(vllm_config)
++        if self.quant_config is None:
++            from vllm.platforms import current_platform
++
++            if current_platform.is_rocm():
++                from vllm.models.qwen4_exp.amd.exl3_moe import (
++                    RedShiftW8A16DenseConfig,
++                    is_redshift_dflash_w8a16_enabled,
++                )
++
++                if is_redshift_dflash_w8a16_enabled():
++                    self.quant_config = RedShiftW8A16DenseConfig(mode="dflash")
+         if self.quant_config is not None and self.quant_config_mapper is not None:
+             self.quant_config.apply_vllm_mapper(self.quant_config_mapper)
+         map_draft_quant_config(
+@@ -484,11 +495,19 @@ class DFlashQwen3Model(nn.Module):
  
          current_vllm_config = get_current_vllm_config()
  
@@ -85,7 +104,7 @@ index ed1e08a860..bfdf69d9da 100644
  
          # Masked query slots are fed to the draft as `mask_token_id`. Most DFlash
          # checkpoints will have the mask embedding in the vocabulary embedding table
-@@ -898,20 +906,29 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
+@@ -898,20 +917,29 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
          )
  
          logit_scale = getattr(self.config, "logit_scale", 1.0)
@@ -126,6 +145,33 @@ index ed1e08a860..bfdf69d9da 100644
          if self.config.draft_vocab_size != target_vocab_size:
              self.draft_id_to_target_id = nn.Parameter(
                  torch.zeros(self.config.draft_vocab_size, dtype=torch.long),
+diff --git a/vllm/model_executor/models/qwen3_dflash2.py b/vllm/model_executor/models/qwen3_dflash2.py
+index dba296ddfc..ddadd81dd6 100644
+--- a/vllm/model_executor/models/qwen3_dflash2.py
++++ b/vllm/model_executor/models/qwen3_dflash2.py
+@@ -553,6 +553,22 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
+     model_cls = DFlash2Qwen3Model
+ 
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
++        from vllm.platforms import current_platform
++
++        if current_platform.is_rocm():
++            from vllm.config import replace
++            from vllm.models.qwen4_exp.amd.exl3_moe import (
++                RedShiftW8A16DenseConfig,
++                is_redshift_dflash_w8a16_enabled,
++            )
++
++            if is_redshift_dflash_w8a16_enabled():
++                vllm_config = replace(
++                    vllm_config,
++                    quant_config=RedShiftW8A16DenseConfig(
++                        mode="dflash", base_quant_config=vllm_config.quant_config
++                    ),
++                )
+         super().__init__(vllm_config=vllm_config, prefix=prefix)
+         draft_config = self.config.dflash_config
+         softcap = float(draft_config.get("final_logit_softcapping") or 0.0)
 diff --git a/vllm/v1/worker/gpu/spec_decode/dflash/config.py b/vllm/v1/worker/gpu/spec_decode/dflash/config.py
 index 9f5a099656..4ce0c8e2db 100644
 --- a/vllm/v1/worker/gpu/spec_decode/dflash/config.py
@@ -185,7 +231,7 @@ index 87851aef20..4d1e9d42fc 100644
  
      return dflash_model
 diff --git a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
-index bea6da875d..49ca6c384f 100644
+index bea6da875d..33b68b4b8a 100644
 --- a/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
 +++ b/vllm/v1/worker/gpu/spec_decode/eagle/utils.py
 @@ -9,6 +9,7 @@ from vllm.config import VllmConfig, replace
@@ -205,21 +251,41 @@ index bea6da875d..49ca6c384f 100644
      can_share: bool = True,
  ) -> nn.Module | None:
      """Install the target lm_head, or its quantized copy, on a drafter that
-@@ -70,7 +71,12 @@ def share_target_lm_head(
+@@ -70,7 +71,32 @@ def share_target_lm_head(
          return None
      head = target_lm_head
      if quantization is not None:
 -        head = quantized_lm_head_copy(target_lm_head, quantization)
++        from vllm.platforms import current_platform
++
 +        target_qm = getattr(target_lm_head, "quant_method", None)
 +        target_cls = _LM_HEAD_METHODS.get(quantization)
-+        if target_cls is not None and isinstance(target_qm, target_cls):
++        if current_platform.is_rocm():
++            from vllm.models.qwen4_exp.amd.exl3_moe import (
++                RedShiftW4A16DraftLMHead,
++                is_redshift_dflash_w4_lm_head_enabled,
++            )
++
++            if is_redshift_dflash_w4_lm_head_enabled() and getattr(
++                target_lm_head, "tp_size", 1
++            ) == 1:
++                head = RedShiftW4A16DraftLMHead(target_lm_head)
++            elif (
++                target_cls is not None and isinstance(target_qm, target_cls)
++            ) or getattr(target_qm, "is_redshift_w8a16", False):
++                head = target_lm_head
++            else:
++                head = quantized_lm_head_copy(target_lm_head, quantization)
++        elif (target_cls is not None and isinstance(target_qm, target_cls)) or getattr(
++            target_qm, "is_redshift_w8a16", False
++        ):
 +            head = target_lm_head
 +        else:
 +            head = quantized_lm_head_copy(target_lm_head, quantization)
      if draft_lm_head is not None:
          del draft_model.lm_head
      draft_model.lm_head = head
-@@ -171,4 +177,9 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
+@@ -171,4 +197,9 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
                  if hasattr(module, "topk_indices_buffer"):
                      module.topk_indices_buffer = target_buffer
  

@@ -5,13 +5,13 @@
 </p>
 
 <p align="center">
-  <img alt="GPU" src="https://img.shields.io/badge/GPU-Radeon%20AI%20PRO%20R9700-ED1C24">
-  <img alt="arch" src="https://img.shields.io/badge/arch-gfx1201%20%C2%B7%20RDNA4-555">
+  <img alt="GPU" src="https://img.shields.io/badge/GPU-Radeon%20AI%20PRO%20R9700%20%7C%20Blackwell%20sm__120%20(Beta)-ED1C24">
+  <img alt="arch" src="https://img.shields.io/badge/arch-gfx1201%20RDNA4%20%C2%B7%20sm__120%20Beta-555">
   <img alt="ROCm" src="https://img.shields.io/badge/ROCm-10.0%20(pip)-555">
   <img alt="quality" src="https://img.shields.io/badge/quality-lossless%20spec%20decode%20%26%20KLD--gated-2EA44F">
 </p>
 
-**Run frontier open models on a single 32 GB AMD Radeon GPU — at full long context, full fidelity, and full speed.**
+**Run frontier open models on a single 32 GB GPU — at full long context, full fidelity, and full speed.**
 
 Upstream vLLM routinely launches new architectures only for NVIDIA Hopper/Blackwell or AMD MI355X datacenter GPUs, leaving consumer RDNA4 cards (`gfx1201`, 32 GB) either unsupported or stuck on slow, heavily compressed fallbacks. **vllm-redshift** bridges that gap one model at a time: native RDNA4 HIP & Triton kernels, lossless speculative decoding, and VRAM-engineered KV/offload paths — maintained as clean, byte-exact patch series on top of pinned upstream vLLM and shipped as turnkey OpenAI-compatible Docker images.
 
@@ -19,15 +19,16 @@ Upstream vLLM routinely launches new architectures only for NVIDIA Hopper/Blackw
 
 All numbers on 1× Radeon AI PRO R9700 (32 GB).
 
-| | **[Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md)** · `v0.4.0` | **[Inkling-2-Mini](docs/models/inkling-2-mini.md)** · `v0.5.1` |
+| | **[Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md)** · `v0.5.0` | **[Inkling-2-Mini](docs/models/inkling-2-mini.md)** · `v0.5.1` |
 |---|---|---|
 | **Model** | 35B MoE, 3B active · vision | 26B MoE, 3.5B active · vision |
-| **Weights** | [`RedShift-6bpw`](https://huggingface.co/abhinand/Qwen4-35B-A3B-RedShift-6bpw), 26.0 GiB on GPU *(24.4 GiB FP8 Fast)* | [Official checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini) as shipped, 20 GiB |
-| **Quality** | KLD `0.0195` vs BF16 lossless *(0.0244 FP8 Fast, still < Official FP8 0.0264)* | Unchanged (no requantization) |
-| **Context** | 262K + vision (297K–361K KV) · 512K text · 4 × 192K | 192K × 2 requests |
-| **Decode** | 159–175 tok/s mean, 253–282 peak · 245 total over 4 streams | 92–137 tok/s at `T=1.0` |
-| **Prefill** | 2,614–3,031 tok/s lossless · 2,808–3,344 FP8 Fast (4K–64K) | 3,700–4,600 tok/s (4K–64K) |
-| **Spec decode** | DFlash2 `k=7`, lossless (MTP-3 fallback) | DSpark `k=7`, output-exact |
+| **Weights** | [`RedShift-6bpw`](https://huggingface.co/abhinand/Qwen4-35B-A3B-RedShift-6bpw), `22.3 GiB` GPU (W8A16) · `26.0 GiB` pure BF16 dense | [Official checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini) as shipped, 20 GiB |
+| **Quality** | KLD **`0.0220`** W8A16 (`0.0195` pure BF16) — beats Official FP8 (`0.0264`) · **LiveCodeBench v6 `56.39%`** (> Official FP8 `56.17%`) | Unchanged (no requantization) |
+| **Context** | 262K + vision · 512K text · 4 × 192K | 192K × 2 requests |
+| **Decode** | **`197` mean / `237` peak Chat · `317` peak Greedy** (`156–178` Thinking) · `145` no-spec on Blackwell `sm_120` (Beta) | 92–137 tok/s at `T=1.0` |
+| **Prefill** | **`5,140–5,331 tok/s`** default 16-bit acts · **`5,842 tok/s`** opt-in `FAST_PREFILL=1` | 3,700–4,600 tok/s (4K–64K) |
+| **Spec decode** | DFlash2 `k=7` (`incoai` / `RadixArk`), lossless (MTP-3 fallback) | DSpark `k=7`, output-exact |
+| **GPUs** | 1× AMD R9700 (`gfx1201`) · **NVIDIA Blackwell `sm_120` / RTX 5090 (Beta)** | 1× AMD R9700 (`gfx1201`) |
 | **More** | [Guide](docs/models/qwen4-35b-a3b.md) · [Changelog](models/qwen4-35b-a3b/CHANGELOG.md) | [Guide](docs/models/inkling-2-mini.md) · [Changelog](models/inkling2-mini/CHANGELOG.md) |
 
 Both models ship native reasoning parsers, OpenAI tool calling and vision, and idle at ~0% CPU (`ROCPROFILER_REGISTER_ENABLED=0`).
@@ -36,13 +37,14 @@ Both models ship native reasoning parsers, OpenAI tool calling and vision, and i
 
 ### Qwen4-35B-A3B
 
-On a 32 GB card you normally choose between a 3–4 bit GGUF (worse tool calling, no vision) and short context. Here you get near-BF16 quality, 262K–512K context, 2.6K–3.3K tok/s prefill, and 159–282 tok/s decode inside vLLM:
+On a 32 GB card you normally choose between a 3–4 bit GGUF (worse tool calling, no vision) and short context. `v0.5.0` delivers near-BF16 quality that beats Official FP8 on full LiveCodeBench v6, **5.1K–5.8K tok/s prefill**, and **up to 317 tok/s decode** inside vLLM:
 
-- **Near-BF16 quality in 26 GiB (default lossless).** Only routed experts are quantized (EXL3, 5–6 bit). Dense layers, attention, shared experts, `lm_head`, and vision stay BF16: KLD **`0.0195`** vs BF16 over 16,378 tokens on `v0.4.0` (with FP8 KV cache).
-- **Pure RDNA4 HIP & BF16 WMMA kernels, no `exllamav3` at runtime.** AOT wave32 kernels for EXL3 (`K ∈ {4, 5, 6}`), fused router + shared-expert MoE block, fused EXL3-to-BF16-WMMA prefill, and coalesced RDNA4 QSA sparse prefill (**2.0–2.3× faster prefill**, **2.2× faster 166K concurrent needles** in `v0.4.0`). Source: `csrc/qwen4_exp/exl3_moe_rdna4.cu` in the [model patch](models/qwen4-35b-a3b/patches/model/0201-qwen4-amd-gfx1201-exl3-ple-mtp-dflash2.patch).
+- **Beats Official FP8 in a 32 GB footprint.** Routed experts use 5–6 bit EXL3; dense/attention/shared/`lm_head`/HC weights run in Group-128 INT8 **W8A16** with 16-bit activations by default (**`0.02203` exact KLD** vs BF16 — 16.5% better than Official FP8 `0.0264`; set `VLLM_QWEN4_W8A16=0` for pure BF16 dense at **`0.01950` KLD**). On full zero-subsetting **LiveCodeBench v6 (`n=454`)**, `RedShift-6bpw` scores **`56.39%` (`256/454`)**, beating **Official FP8 (`56.17%`, `255/454`)** vs **BF16 (`57.71%`, `262/454`)**.
+- **Pure RDNA4 HIP & WMMA kernels (`18.65 ms/step`, `5.1K–5.8K` prefill).** Zero `exllamav3` at runtime: 1-launch persistent HyperConnections, router, shared-expert+reduce, and W8A16 linear kernels; fused FP16-WMMA M=256 EXL3 MoE prefill; native RDNA4 WMMA QSA sparse prefill (`4.1–5.3×` faster); row-major fused GDN prefill conv+L2norm (`6.35×` faster) + `rms_norm_gated` (`11.7×` faster) + exact 1K GDN sub-chunking. Source: `csrc/qwen4_exp/exl3_moe_rdna4.cu` in the [model patch](models/qwen4-35b-a3b/patches/model/0201-qwen4-amd-gfx1201-exl3-ple-mtp-dflash2.patch).
+- **NVIDIA Blackwell `sm_120` / RTX 5090 support (Beta).** Native Warp32 CUDA EXL3 QTIP (`mul1`, `K ∈ {4, 5, 6}`) fused MoE kernels (`csrc/qwen4_exp/exl3_moe_cuda.cu`, `0.95 ms` for 40 MoE layers at `M=1`, `cos=0.999988`) + host-pinned `embed_tokens`. Validated on RTX PRO 6000 Blackwell (`sm_120`) under a strict 32 GB RTX 5090 budget (`26.68 GiB` reserved / `27.18 GiB` peak, `144.5 tok/s` single-stream greedy without spec decode). Currently **Beta** pending live RTX 5090 testing.
 - **Zero-copy host-RAM `embed_tokens` + NVMe-offloaded PLE.** Input embeddings stay in pinned host RAM (`+0.96 GiB` VRAM free, `0.00000` KLD) and the 19.1 GiB PLE table streams from NVMe via `mmap` + `posix_fadvise`.
-- **One optional speed toggle (`VLLM_QWEN4_FP8_FAST=1`).** Default is 100% lossless (`0.0195` KLD); setting `VLLM_QWEN4_FP8_FAST=1` puts `QKV` + shared `lm_head` into RDNA4 per-tensor FP8 (`0.0244` KLD, still below Official FP8 `0.0264`), reclaiming another `1.64 GiB` VRAM (`361K` KV pool) and pushing prefill to **`3,344 tok/s`** and decode up to **`175 mean / 282 peak tok/s`**.
-- **NVFP4 KV cache + lossless speculative decoding.** Native RDNA4 QAT NVFP4 KV reaches 512K context or 4 streams at 192K; DFlash2 `k=7` drafts losslessly with an FP8 `lm_head` (MTP-3 fallback built in).
+- **Opt-in speed toggles.** Default is 16-bit activations (`0.02203` KLD, `5,140–5,331 tok/s` prefill). Add `VLLM_QWEN4_FAST_PREFILL=1` for **`5,842 tok/s`** prefill (`0.03248` KLD), `VLLM_QWEN4_DFLASH_W4_LM_HEAD=1` for a 4-bit (~262 MiB) DFlash2 draft `lm_head`, or `VLLM_QWEN4_W8A16=0` for pure BF16 dense (`0.01950` KLD).
+- **NVFP4 KV cache + lossless speculative decoding.** Native RDNA4 QAT NVFP4 KV reaches 512K context or 4 streams at 192K; DFlash2 `k=7` (`incoai/Qwen4-35B-A3B-DFlash2` or `RadixArk/Qwen4-35B-A3B-Dflash2`) drafts losslessly (MTP-3 fallback built in).
 
 <details>
 <summary>Qwen4-35B-A3B v0.4.0 vs v0.3.0 chart on 1× R9700 (full tables in docs/models/qwen4-35b-a3b.md)</summary>
@@ -86,11 +88,14 @@ git clone --recursive https://github.com/abhinand5/vllm-redshift && cd vllm-reds
 ```bash
 scripts/build-image.sh qwen4-35b-a3b   # or IMAGE=ghcr.io/abhinand5/vllm-redshift:qwen4-35b-a3b
 
-# default: 262K context + vision, FP8 KV, lossless (0.0195 KLD)
+# default (v0.5.0 W8A16, 16-bit acts): 262K + vision, 0.0220 KLD, 5.1K–5.3K prefill, up to 317 tok/s decode
 MODEL_DIR=~/models/Qwen4-35B-A3B-RedShift-6bpw scripts/serve.sh qwen4-35b-a3b
 
-# optional FP8 fast mode: QKV + shared lm_head in FP8 (0.0244 KLD, 361K KV, up to 3.3K prefill / 282 decode)
-VLLM_QWEN4_FP8_FAST=1 MODEL_DIR=~/models/Qwen4-35B-A3B-RedShift-6bpw scripts/serve.sh qwen4-35b-a3b
+# opt-in fast prefill (5.8K tok/s prefill, 0.0325 KLD):
+VLLM_QWEN4_FAST_PREFILL=1 MODEL_DIR=~/models/Qwen4-35B-A3B-RedShift-6bpw scripts/serve.sh qwen4-35b-a3b
+
+# pure BF16 dense mode (0.0195 KLD lossless):
+VLLM_QWEN4_W8A16=0 MODEL_DIR=~/models/Qwen4-35B-A3B-RedShift-6bpw scripts/serve.sh qwen4-35b-a3b
 
 # long_ctx: 512K context, text only, NVFP4 KV
 MODE=long_ctx MODEL_DIR=~/models/Qwen4-35B-A3B-RedShift-6bpw scripts/serve.sh qwen4-35b-a3b
@@ -99,7 +104,7 @@ MODE=long_ctx MODEL_DIR=~/models/Qwen4-35B-A3B-RedShift-6bpw scripts/serve.sh qw
 MODE=concurrent MODEL_DIR=~/models/Qwen4-35B-A3B-RedShift-6bpw scripts/serve.sh qwen4-35b-a3b
 ```
 
-DFlash2 turns on when [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) is at `~/models/Qwen4-35B-A3B-Dflash2` (or `DRAFT_DIR=...`); otherwise the built-in MTP-3 head is used.
+DFlash2 turns on automatically when [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) is at `~/models/Qwen4-35B-A3B-DFlash2-incoai` or [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) is at `~/models/Qwen4-35B-A3B-Dflash2` (or `DRAFT_DIR=...`); otherwise the built-in MTP-3 head is used.
 
 ### Run Inkling-2-Mini
 
