@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="640" viewBox="0 0 800 640" font-family="Noto Sans, DejaVu Sans, sans-serif" role="img" aria-label="LiveCodeBench v6 (n=454, zero subsetting): RedShift-6bpw 56.39% vs Official FP8 56.17% vs BF16 57.71%">
+<rect x="0.5" y="0.5" width="799" height="639" rx="14" fill="#ffffff" stroke="#e5e7eb"/>
+<text x="40" y="48" font-size="24.5" font-weight="700" fill="#111827">RedShift-6bpw beats Official FP8 on LiveCodeBench v6</text>
+<text x="40" y="75" font-size="15.5" font-weight="400" fill="#4b5563">Full 2024-08..2025-05 window (n=454, zero subsetting) · identical PRO 6000 serving &amp; grading (T=0.6)</text>
+<rect x="40" y="92" width="212" height="29" rx="14.5" fill="#fef2f2"/>
+<text x="146.0" y="111.5" font-size="14" font-weight="700" fill="#b91c1c" text-anchor="middle">56.39% vs 56.17% FP8</text>
+<rect x="262" y="92" width="206" height="29" rx="14.5" fill="#fef2f2"/>
+<text x="365.0" y="111.5" font-size="14" font-weight="700" fill="#b91c1c" text-anchor="middle">24.35 GiB (fits 32 GB)</text>
+<rect x="478" y="92" width="224" height="29" rx="14.5" fill="#fef2f2"/>
+<text x="590.0" y="111.5" font-size="14" font-weight="700" fill="#b91c1c" text-anchor="middle">54.29% on newest test6</text>
+<rect x="40" y="135" width="13" height="13" rx="3" fill="#2563eb"/>
+<text x="59" y="146.5" font-size="13.5" font-weight="600" fill="#111827">BF16 Reference (~70 GiB)</text>
+<rect x="260" y="135" width="13" height="13" rx="3" fill="#9ca3af"/>
+<text x="279" y="146.5" font-size="13.5" font-weight="600" fill="#111827">Official FP8 (~36 GiB)</text>
+<rect x="465" y="135" width="13" height="13" rx="3" fill="#dc2626"/>
+<text x="484" y="146.5" font-size="13.5" font-weight="600" fill="#111827">RedShift-6bpw (24.35 GiB · fits 32 GB)</text>
+<rect x="32" y="164" width="736" height="328" rx="10" fill="#f9fafb" stroke="#e5e7eb"/>
+<text x="48" y="192" font-size="16.5" font-weight="700" fill="#111827">LiveCodeBench v6 pass@1 breakdown</text>
+<text x="752" y="192" font-size="13.5" font-weight="500" fill="#6b7280" text-anchor="end">pass@1 (%) · higher is better</text>
+<text x="186" y="238" font-size="13.5" font-weight="600" fill="#111827" text-anchor="end">Overall (n=454)</text>
+<rect x="196" y="212" width="259.7" height="10" rx="3" fill="#2563eb"/>
+<text x="463.7" y="222.5" font-size="12.5" font-weight="400" fill="#6b7280">57.71% (262)</text>
+<rect x="196" y="227" width="252.8" height="10" rx="3" fill="#9ca3af"/>
+<text x="456.8" y="237.5" font-size="12.5" font-weight="400" fill="#6b7280">56.17% (255)</text>
+<rect x="196" y="242" width="253.8" height="12" rx="3" fill="#dc2626"/>
+<text x="457.8" y="252.5" font-size="12.5" font-weight="700" fill="#111827">56.39% (256)</text>
+<line x1="48" y1="261" x2="752" y2="261" stroke="#e5e7eb"/>
+<text x="186" y="293" font-size="13.5" font-weight="600" fill="#111827" text-anchor="end">Easy (n=110)</text>
+<rect x="196" y="267" width="425.5" height="10" rx="3" fill="#2563eb"/>
+<text x="629.5" y="277.5" font-size="12.5" font-weight="400" fill="#6b7280">94.55% (104)</text>
+<rect x="196" y="282" width="421.4" height="10" rx="3" fill="#9ca3af"/>
+<text x="625.4" y="292.5" font-size="12.5" font-weight="400" fill="#6b7280">93.64% (103)</text>
+<rect x="196" y="297" width="425.5" height="12" rx="3" fill="#dc2626"/>
+<text x="629.5" y="307.5" font-size="12.5" font-weight="700" fill="#111827">94.55% (104)</text>
+<line x1="48" y1="316" x2="752" y2="316" stroke="#e5e7eb"/>
+<text x="186" y="348" font-size="13.5" font-weight="600" fill="#111827" text-anchor="end">Medium (n=141)</text>
+<rect x="196" y="322" width="306.4" height="10" rx="3" fill="#2563eb"/>
+<text x="510.4" y="332.5" font-size="12.5" font-weight="400" fill="#6b7280">68.09% (96)</text>
+<rect x="196" y="337" width="309.6" height="10" rx="3" fill="#9ca3af"/>
+<text x="513.6" y="347.5" font-size="12.5" font-weight="400" fill="#6b7280">68.79% (97)</text>
+<rect x="196" y="352" width="309.6" height="12" rx="3" fill="#dc2626"/>
+<text x="513.6" y="362.5" font-size="12.5" font-weight="700" fill="#111827">68.79% (97)</text>
+<line x1="48" y1="371" x2="752" y2="371" stroke="#e5e7eb"/>
+<text x="186" y="403" font-size="13.5" font-weight="600" fill="#111827" text-anchor="end">Hard (n=203)</text>
+<rect x="196" y="377" width="137.4" height="10" rx="3" fill="#2563eb"/>
+<text x="341.4" y="387.5" font-size="12.5" font-weight="400" fill="#6b7280">30.54% (62)</text>
+<rect x="196" y="392" width="121.9" height="10" rx="3" fill="#9ca3af"/>
+<text x="325.9" y="402.5" font-size="12.5" font-weight="400" fill="#6b7280">27.09% (55)</text>
+<rect x="196" y="407" width="121.9" height="12" rx="3" fill="#dc2626"/>
+<text x="325.9" y="417.5" font-size="12.5" font-weight="700" fill="#111827">27.09% (55)</text>
+<line x1="48" y1="426" x2="752" y2="426" stroke="#e5e7eb"/>
+<text x="186" y="458" font-size="13.5" font-weight="600" fill="#111827" text-anchor="end">Newest test6 (n=175)</text>
+<rect x="196" y="432" width="231.4" height="10" rx="3" fill="#2563eb"/>
+<text x="435.4" y="442.5" font-size="12.5" font-weight="400" fill="#6b7280">51.43% (90)</text>
+<rect x="196" y="447" width="234.0" height="10" rx="3" fill="#9ca3af"/>
+<text x="438.0" y="457.5" font-size="12.5" font-weight="400" fill="#6b7280">52.00% (91)</text>
+<rect x="196" y="462" width="244.3" height="12" rx="3" fill="#dc2626"/>
+<text x="448.3" y="472.5" font-size="12.5" font-weight="700" fill="#111827">54.29% (95)</text>
+<rect x="32.0" y="508" width="237.3" height="96" rx="10" fill="#f9fafb" stroke="#e5e7eb" stroke-width="1"/>
+<text x="46.0" y="531" font-size="14.5" font-weight="700" fill="#2563eb">BF16 Reference</text>
+<text x="46.0" y="553" font-size="14" font-weight="700" fill="#111827">57.71% (262/454)</text>
+<text x="46.0" y="573" font-size="13" font-weight="500" fill="#4b5563">~70 GiB text GPU weights</text>
+<text x="46.0" y="592" font-size="12.5" font-weight="400" fill="#6b7280">Requires 80–96 GB GPU</text>
+<rect x="281.3" y="508" width="237.3" height="96" rx="10" fill="#f9fafb" stroke="#e5e7eb" stroke-width="1"/>
+<text x="295.3" y="531" font-size="14.5" font-weight="700" fill="#9ca3af">Official FP8 (W8A8)</text>
+<text x="295.3" y="553" font-size="14" font-weight="700" fill="#111827">56.17% (255/454)</text>
+<text x="295.3" y="573" font-size="13" font-weight="500" fill="#4b5563">~36 GiB text GPU weights</text>
+<text x="295.3" y="592" font-size="12.5" font-weight="400" fill="#6b7280">Does not fit 32 GB GPU</text>
+<rect x="530.7" y="508" width="237.3" height="96" rx="10" fill="#f9fafb" stroke="#dc2626" stroke-width="1.6"/>
+<text x="544.7" y="531" font-size="14.5" font-weight="700" fill="#dc2626">RedShift-6bpw (Ours)</text>
+<text x="544.7" y="553" font-size="14" font-weight="700" fill="#111827">56.39% (256/454)</text>
+<text x="544.7" y="573" font-size="13" font-weight="500" fill="#4b5563">24.35 GiB text GPU weights</text>
+<text x="544.7" y="592" font-size="12.5" font-weight="400" fill="#6b7280">Fits 32 GB · fewest truncs (133)</text>
+<text x="40" y="624" font-size="12.5" font-weight="400" fill="#6b7280">All 454 LiveCodeBench v6 problems (test3..test6), max_tokens=24576, T=0.6, same vLLM server &amp; grader on RTX PRO 6000.</text>
+</svg>

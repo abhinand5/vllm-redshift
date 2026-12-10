@@ -8,7 +8,7 @@ the defaults are, and what every switch costs. Numbers below include the `v0.5.0
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../assets/qwen4-35b-a3b-r9700-dark.svg">
-  <img alt="Qwen4-35B-A3B on one Radeon AI PRO R9700: v0.4.0 Lossless and FP8 Fast vs v0.3.0." src="../../assets/qwen4-35b-a3b-r9700-light.svg" width="800">
+  <img alt="Qwen4-35B-A3B v0.5.0 on one Radeon AI PRO R9700: 5.1K–5.8K prefill and up to 317 tok/s decode vs v0.4.0 and v0.3.0." src="../../assets/qwen4-35b-a3b-r9700-light.svg" width="800">
 </picture>
 
 ## Checkpoint effective bits-per-weight
@@ -51,6 +51,11 @@ Evaluated across all 454 official problems on RTX PRO 6000 Blackwell (`T=0.6`, i
 | **BF16 Reference** | `~70 GiB` | `57.71%` (`262/454`) | `94.55%` (`104`) | `68.09%` (`96`) | `30.54%` (`62`) | `51.43%` (`90`) | `136` |
 | **Official FP8** | `~36 GiB` | `56.17%` (`255/454`) | `93.64%` (`103`) | `68.79%` (`97`) | `27.09%` (`55`) | `52.00%` (`91`) | `138` |
 | **`RedShift-6bpw`** | **`24.35 GiB`** (fits 32 GB) | **`56.39%` (`256/454`)** | **`94.55%` (`104`)** | **`68.79%` (`97`)** | **`27.09%` (`55`)** | **`54.29%` (`95`)** | **`133`** |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/qwen4-35b-a3b-lcb-v6-dark.svg">
+  <img alt="Full LiveCodeBench v6 (n=454, zero subsetting): RedShift-6bpw 56.39% beats Official FP8 56.17% vs BF16 57.71%." src="../../assets/qwen4-35b-a3b-lcb-v6-light.svg" width="800">
+</picture>
 
 ### NVIDIA Blackwell `sm_120` / RTX 5090 32 GB Support (Beta)
 

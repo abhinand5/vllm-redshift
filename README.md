@@ -47,11 +47,16 @@ On a 32 GB card you normally choose between a 3–4 bit GGUF (worse tool calling
 - **NVFP4 KV cache + lossless speculative decoding.** Native RDNA4 QAT NVFP4 KV reaches 512K context or 4 streams at 192K; DFlash2 `k=7` (`incoai/Qwen4-35B-A3B-DFlash2` or `RadixArk/Qwen4-35B-A3B-Dflash2`) drafts losslessly (MTP-3 fallback built in).
 
 <details>
-<summary>Qwen4-35B-A3B v0.4.0 vs v0.3.0 chart on 1× R9700 (full tables in docs/models/qwen4-35b-a3b.md)</summary>
+<summary>Qwen4-35B-A3B v0.5.0 performance on 1× R9700 &amp; full LiveCodeBench v6 charts (full tables in docs/models/qwen4-35b-a3b.md)</summary>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./assets/qwen4-35b-a3b-r9700-dark.svg">
-  <img alt="Qwen4-35B-A3B on one Radeon AI PRO R9700: v0.4.0 Lossless and FP8 Fast vs v0.3.0." src="./assets/qwen4-35b-a3b-r9700-light.svg" width="800">
+  <img alt="Qwen4-35B-A3B v0.5.0 on one Radeon AI PRO R9700: 5.1K–5.8K prefill and up to 317 tok/s decode vs v0.4.0 and v0.3.0." src="./assets/qwen4-35b-a3b-r9700-light.svg" width="800">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/qwen4-35b-a3b-lcb-v6-dark.svg">
+  <img alt="Full LiveCodeBench v6 (n=454, zero subsetting): RedShift-6bpw 56.39% beats Official FP8 56.17% vs BF16 57.71%." src="./assets/qwen4-35b-a3b-lcb-v6-light.svg" width="800">
 </picture>
 
 </details>

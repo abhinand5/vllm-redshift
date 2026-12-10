@@ -1,101 +1,93 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="800" height="720" viewBox="0 0 800 720" font-family="Noto Sans, DejaVu Sans, sans-serif" role="img" aria-label="Qwen4-35B-A3B-RedShift-6bpw on 1x Radeon AI PRO R9700 (32 GB): v0.4.0 Lossless and FP8 Fast vs v0.3.0">
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="720" viewBox="0 0 800 720" font-family="Noto Sans, DejaVu Sans, sans-serif" role="img" aria-label="Qwen4-35B-A3B-RedShift-6bpw v0.5.0 on 1x Radeon AI PRO R9700 (32 GB)">
 <rect x="0.5" y="0.5" width="799" height="719" rx="14" fill="#0f1420" stroke="#1f2937"/>
-<text x="40.0" y="48.0" font-size="26" font-weight="700" fill="#f3f4f6" text-anchor="start" >2× faster prefill and up to 282 tok/s on 1× R9700</text>
-<text x="40.0" y="76.0" font-size="16" font-weight="400" fill="#c2c7d0" text-anchor="start" >Final v0.4.0 AOT image · Vision + DFlash2 (k=7) · FP8 KV · 262K context on 32 GB</text>
-<rect x="40" y="94" width="131" height="30" rx="15" fill="#2a1418"/>
-<text x="52.0" y="115.0" font-size="15" font-weight="700" fill="#fca5a5" text-anchor="start" >2.0–2.3× prefill</text>
-<rect x="180.796875" y="94" width="166" height="30" rx="15" fill="#2a1418"/>
-<text x="192.8" y="115.0" font-size="15" font-weight="700" fill="#fca5a5" text-anchor="start" >0.0195 KLD lossless</text>
-<rect x="356.4375" y="94" width="204" height="30" rx="15" fill="#2a1418"/>
-<text x="368.4" y="115.0" font-size="15" font-weight="700" fill="#fca5a5" text-anchor="start" >2.2× faster 166K needles</text>
-<rect x="40.0" y="136" width="14" height="14" rx="3" fill="#64748b"/>
-<text x="60.0" y="148.0" font-size="14" font-weight="600" fill="#f3f4f6" text-anchor="start" >v0.3.0</text>
-<rect x="121.9" y="136" width="14" height="14" rx="3" fill="#ff5f5f"/>
-<text x="141.9" y="148.0" font-size="14" font-weight="600" fill="#f3f4f6" text-anchor="start" >v0.4.0 Default (Lossless · 0.0195 KLD)</text>
-<rect x="415.9" y="136" width="14" height="14" rx="3" fill="#fbbf24"/>
-<text x="435.9" y="148.0" font-size="14" font-weight="600" fill="#f3f4f6" text-anchor="start" >v0.4.0 FP8 Fast (QKV + lm_head · 0.0244 KLD)</text>
-<rect x="32" y="166" width="360" height="378" rx="10" fill="#141a27" stroke="#1f2937"/>
-<text x="48.0" y="196.0" font-size="18" font-weight="700" fill="#f3f4f6" text-anchor="start" >Prefill speed</text>
-<text x="376.0" y="196.0" font-size="14" font-weight="500" fill="#9ca3af" text-anchor="end" >tok/s · higher is better</text>
-<text x="144.0" y="248.0" font-size="14" font-weight="600" fill="#f3f4f6" text-anchor="end" >4K prompt</text>
-<rect x="154" y="215.0" width="71.8" height="13" rx="3.5" fill="#64748b"/>
-<text x="232.8" y="227.0" font-size="14" font-weight="400" fill="#9ca3af" text-anchor="start" >1,428</text>
-<rect x="154" y="236.0" width="152.4" height="15" rx="3.5" fill="#ff5f5f"/>
-<text x="313.4" y="248.0" font-size="14" font-weight="700" fill="#f3f4f6" text-anchor="start" >3,031</text>
-<rect x="154" y="257.0" width="168.2" height="15" rx="3.5" fill="#fbbf24"/>
-<text x="329.2" y="269.0" font-size="14" font-weight="700" fill="#f3f4f6" text-anchor="start" >3,344</text>
-<line x1="46" y1="289.5" x2="378" y2="289.5" stroke="#1c2331"/>
-<text x="144.0" y="329.5" font-size="14" font-weight="600" fill="#f3f4f6" text-anchor="end" >16K prompt</text>
-<rect x="154" y="296.5" width="70.4" height="13" rx="3.5" fill="#64748b"/>
-<text x="231.4" y="308.5" font-size="14" font-weight="400" fill="#9ca3af" text-anchor="start" >1,400</text>
-<rect x="154" y="317.5" width="139.3" height="15" rx="3.5" fill="#ff5f5f"/>
-<text x="300.3" y="329.5" font-size="14" font-weight="700" fill="#f3f4f6" text-anchor="start" >2,770</text>
-<rect x="154" y="338.5" width="148.6" height="15" rx="3.5" fill="#fbbf24"/>
-<text x="309.6" y="350.5" font-size="14" font-weight="700" fill="#f3f4f6" text-anchor="start" >2,955</text>
-<line x1="46" y1="371.0" x2="378" y2="371.0" stroke="#1c2331"/>
-<text x="144.0" y="411.0" font-size="14" font-weight="600" fill="#f3f4f6" text-anchor="end" >64K prompt</text>
-<rect x="154" y="378.0" width="69.2" height="13" rx="3.5" fill="#64748b"/>
-<text x="230.2" y="390.0" font-size="14" font-weight="400" fill="#9ca3af" text-anchor="start" >1,376</text>
-<rect x="154" y="399.0" width="131.4" height="15" rx="3.5" fill="#ff5f5f"/>
-<text x="292.4" y="411.0" font-size="14" font-weight="700" fill="#f3f4f6" text-anchor="start" >2,614</text>
-<rect x="154" y="420.0" width="141.2" height="15" rx="3.5" fill="#fbbf24"/>
-<text x="302.2" y="432.0" font-size="14" font-weight="700" fill="#f3f4f6" text-anchor="start" >2,808</text>
-<line x1="46" y1="452.5" x2="378" y2="452.5" stroke="#1c2331"/>
-<text x="144.0" y="492.5" font-size="14" font-weight="600" fill="#f3f4f6" text-anchor="end" >2×166K wall*</text>
-<rect x="154" y="459.5" width="57.6" height="13" rx="3.5" fill="#64748b"/>
-<text x="218.6" y="471.5" font-size="14" font-weight="400" fill="#9ca3af" text-anchor="start" >1,146</text>
-<rect x="154" y="480.5" width="128.6" height="15" rx="3.5" fill="#ff5f5f"/>
-<text x="289.6" y="492.5" font-size="14" font-weight="700" fill="#f3f4f6" text-anchor="start" >2,557</text>
-<rect x="154" y="501.5" width="131.9" height="15" rx="3.5" fill="#fbbf24"/>
-<text x="292.9" y="513.5" font-size="14" font-weight="700" fill="#f3f4f6" text-anchor="start" >2,624</text>
-<rect x="408" y="166" width="360" height="378" rx="10" fill="#141a27" stroke="#1f2937"/>
-<text x="424.0" y="196.0" font-size="18" font-weight="700" fill="#f3f4f6" text-anchor="start" >Decode speed</text>
-<text x="752.0" y="196.0" font-size="14" font-weight="500" fill="#9ca3af" text-anchor="end" >tok/s · DFlash2 k=7</text>
-<text x="520.0" y="248.0" font-size="14" font-weight="600" fill="#f3f4f6" text-anchor="end" >Chat mean</text>
-<rect x="530" y="215.0" width="94.7" height="13" rx="3.5" fill="#64748b"/>
-<text x="631.7" y="227.0" font-size="14" font-weight="400" fill="#9ca3af" text-anchor="start" >158.7</text>
-<rect x="530" y="236.0" width="94.7" height="15" rx="3.5" fill="#ff5f5f"/>
-<text x="631.7" y="248.0" font-size="14" font-weight="700" fill="#f3f4f6" text-anchor="start" >158.7</text>
-<rect x="530" y="257.0" width="104.3" height="15" rx="3.5" fill="#fbbf24"/>
-<text x="641.3" y="269.0" font-size="14" font-weight="700" fill="#f3f4f6" text-anchor="start" >174.9</text>
-<line x1="422" y1="289.5" x2="754" y2="289.5" stroke="#1c2331"/>
-<text x="520.0" y="329.5" font-size="14" font-weight="600" fill="#f3f4f6" text-anchor="end" >Think mean</text>
-<rect x="530" y="296.5" width="76.2" height="13" rx="3.5" fill="#64748b"/>
-<text x="613.2" y="308.5" font-size="14" font-weight="400" fill="#9ca3af" text-anchor="start" >127.8</text>
-<rect x="530" y="317.5" width="79.5" height="15" rx="3.5" fill="#ff5f5f"/>
-<text x="616.5" y="329.5" font-size="14" font-weight="700" fill="#f3f4f6" text-anchor="start" >133.2</text>
-<rect x="530" y="338.5" width="81.1" height="15" rx="3.5" fill="#fbbf24"/>
-<text x="618.1" y="350.5" font-size="14" font-weight="700" fill="#f3f4f6" text-anchor="start" >135.9</text>
-<line x1="422" y1="371.0" x2="754" y2="371.0" stroke="#1c2331"/>
-<text x="520.0" y="411.0" font-size="14" font-weight="600" fill="#f3f4f6" text-anchor="end" >Greedy mean</text>
-<rect x="530" y="378.0" width="85.2" height="13" rx="3.5" fill="#64748b"/>
-<text x="622.2" y="390.0" font-size="14" font-weight="400" fill="#9ca3af" text-anchor="start" >142.8</text>
-<rect x="530" y="399.0" width="86.9" height="15" rx="3.5" fill="#ff5f5f"/>
-<text x="623.9" y="411.0" font-size="14" font-weight="700" fill="#f3f4f6" text-anchor="start" >145.7</text>
-<rect x="530" y="420.0" width="93.3" height="15" rx="3.5" fill="#fbbf24"/>
-<text x="630.3" y="432.0" font-size="14" font-weight="700" fill="#f3f4f6" text-anchor="start" >156.3</text>
-<line x1="422" y1="452.5" x2="754" y2="452.5" stroke="#1c2331"/>
-<text x="520.0" y="492.5" font-size="14" font-weight="600" fill="#f3f4f6" text-anchor="end" >Peak (math)</text>
-<rect x="530" y="459.5" width="145.6" height="13" rx="3.5" fill="#64748b"/>
-<text x="682.6" y="471.5" font-size="14" font-weight="400" fill="#9ca3af" text-anchor="start" >244.0</text>
-<rect x="530" y="480.5" width="150.8" height="15" rx="3.5" fill="#ff5f5f"/>
-<text x="687.8" y="492.5" font-size="14" font-weight="700" fill="#f3f4f6" text-anchor="start" >252.7</text>
-<rect x="530" y="501.5" width="168.4" height="15" rx="3.5" fill="#fbbf24"/>
-<text x="705.4" y="513.5" font-size="14" font-weight="700" fill="#f3f4f6" text-anchor="start" >282.2</text>
+<text x="40" y="48" font-size="25" font-weight="700" fill="#f3f4f6">5.3K–5.8K prefill and up to 317 tok/s on 1× R9700</text>
+<text x="40" y="75" font-size="15.5" font-weight="400" fill="#c2c7d0">v0.5.0 W8A16 (16-bit acts) · incoai DFlash2 (k=7) · FP8 KV · mb=8192 on 32 GB</text>
+<rect x="40" y="92" width="178" height="29" rx="14.5" fill="#2a1418"/>
+<text x="129.0" y="111.5" font-size="14" font-weight="700" fill="#fca5a5" text-anchor="middle">3.8–4.2× prefill vs v0.3</text>
+<rect x="228" y="92" width="224" height="29" rx="14.5" fill="#2a1418"/>
+<text x="340.0" y="111.5" font-size="14" font-weight="700" fill="#fca5a5" text-anchor="middle">0.0220 KLD (&lt; Official FP8)</text>
+<rect x="462" y="92" width="198" height="29" rx="14.5" fill="#2a1418"/>
+<text x="561.0" y="111.5" font-size="14" font-weight="700" fill="#fca5a5" text-anchor="middle">up to 317 tok/s decode</text>
+<rect x="40" y="135" width="13" height="13" rx="3" fill="#64748b"/>
+<text x="59" y="146.5" font-size="13.5" font-weight="600" fill="#f3f4f6">v0.3.0 baseline</text>
+<rect x="178" y="135" width="13" height="13" rx="3" fill="#60a5fa"/>
+<text x="197" y="146.5" font-size="13.5" font-weight="600" fill="#f3f4f6">v0.4.0 Pure BF16 (0.0195 KLD)</text>
+<rect x="418" y="135" width="13" height="13" rx="3" fill="#ff5f5f"/>
+<text x="437" y="146.5" font-size="13.5" font-weight="600" fill="#f3f4f6">v0.5.0 Default W8A16 (0.0220 KLD)</text>
+<rect x="32" y="164" width="360" height="380" rx="10" fill="#141a27" stroke="#1f2937"/>
+<text x="48" y="194" font-size="17.5" font-weight="700" fill="#f3f4f6">Prefill speed</text>
+<text x="376" y="194" font-size="13.5" font-weight="500" fill="#9ca3af" text-anchor="end">tok/s · higher is better</text>
+<text x="164" y="235" font-size="13" font-weight="500" fill="#c2c7d0" text-anchor="end">v0.3.0 (16K)</text>
+<rect x="172" y="222" width="32.7" height="15" rx="3.5" fill="#64748b"/>
+<text x="211.7" y="235.5" font-size="13.5" font-weight="500" fill="#c2c7d0">1,400</text>
+<text x="164" y="280" font-size="13" font-weight="500" fill="#c2c7d0" text-anchor="end">v0.4.0 (8K mb=2K)</text>
+<rect x="172" y="267" width="51.6" height="15" rx="3.5" fill="#60a5fa"/>
+<text x="230.6" y="280.5" font-size="13.5" font-weight="500" fill="#c2c7d0">2,207</text>
+<text x="164" y="325" font-size="13" font-weight="500" fill="#c2c7d0" text-anchor="end">v0.4.0 (16K)</text>
+<rect x="172" y="312" width="64.8" height="15" rx="3.5" fill="#60a5fa"/>
+<text x="243.8" y="325.5" font-size="13.5" font-weight="500" fill="#c2c7d0">2,770</text>
+<line x1="46" y1="346" x2="378" y2="346" stroke="#1c2331"/>
+<text x="164" y="370" font-size="13" font-weight="700" fill="#f3f4f6" text-anchor="end">v0.5.0 Default (8K)</text>
+<rect x="172" y="357" width="120.2" height="18" rx="3.5" fill="#ff5f5f"/>
+<text x="299.2" y="370.5" font-size="13.5" font-weight="700" fill="#f3f4f6">5,140</text>
+<text x="164" y="415" font-size="13" font-weight="700" fill="#f3f4f6" text-anchor="end">v0.5.0 Default (16K)</text>
+<rect x="172" y="402" width="124.7" height="18" rx="3.5" fill="#ff5f5f"/>
+<text x="303.7" y="415.5" font-size="13.5" font-weight="700" fill="#f3f4f6">5,331</text>
+<line x1="46" y1="436" x2="378" y2="436" stroke="#1c2331"/>
+<text x="164" y="460" font-size="13" font-weight="700" fill="#f3f4f6" text-anchor="end">v0.5.0 Fast* (8K)</text>
+<rect x="172" y="447" width="136.6" height="18" rx="3.5" fill="#fbbf24"/>
+<text x="315.6" y="460.5" font-size="13.5" font-weight="700" fill="#f3f4f6">5,842</text>
+<text x="164" y="505" font-size="13" font-weight="700" fill="#f3f4f6" text-anchor="end">v0.5.0 Fast* (16K)</text>
+<rect x="172" y="492" width="135.4" height="18" rx="3.5" fill="#fbbf24"/>
+<text x="314.4" y="505.5" font-size="13.5" font-weight="700" fill="#f3f4f6">5,792</text>
+<rect x="408" y="164" width="360" height="380" rx="10" fill="#141a27" stroke="#1f2937"/>
+<text x="424" y="194" font-size="17.5" font-weight="700" fill="#f3f4f6">Decode speed</text>
+<text x="752" y="194" font-size="13.5" font-weight="500" fill="#9ca3af" text-anchor="end">tok/s · DFlash2 k=7</text>
+<text x="520" y="250" font-size="13.5" font-weight="600" fill="#f3f4f6" text-anchor="end">Chat mean</text>
+<rect x="530" y="216" width="78.7" height="13" rx="3.5" fill="#64748b"/>
+<text x="615.7" y="228" font-size="13.5" font-weight="400" fill="#9ca3af">158.7</text>
+<rect x="530" y="237" width="78.7" height="13" rx="3.5" fill="#60a5fa"/>
+<text x="615.7" y="249" font-size="13.5" font-weight="400" fill="#9ca3af">158.7</text>
+<rect x="530" y="258" width="97.5" height="15" rx="3.5" fill="#ff5f5f"/>
+<text x="634.5" y="270" font-size="13.5" font-weight="700" fill="#f3f4f6">196.7</text>
+<line x1="422" y1="288" x2="754" y2="288" stroke="#1c2331"/>
+<text x="520" y="332" font-size="13.5" font-weight="600" fill="#f3f4f6" text-anchor="end">Think mean</text>
+<rect x="530" y="298" width="63.4" height="13" rx="3.5" fill="#64748b"/>
+<text x="600.4" y="310" font-size="13.5" font-weight="400" fill="#9ca3af">127.8</text>
+<rect x="530" y="319" width="66.0" height="13" rx="3.5" fill="#60a5fa"/>
+<text x="603.0" y="331" font-size="13.5" font-weight="400" fill="#9ca3af">133.2</text>
+<rect x="530" y="340" width="77.3" height="15" rx="3.5" fill="#ff5f5f"/>
+<text x="614.3" y="352" font-size="13.5" font-weight="700" fill="#f3f4f6">155.9</text>
+<line x1="422" y1="370" x2="754" y2="370" stroke="#1c2331"/>
+<text x="520" y="414" font-size="13.5" font-weight="600" fill="#f3f4f6" text-anchor="end">Greedy mean</text>
+<rect x="530" y="380" width="70.8" height="13" rx="3.5" fill="#64748b"/>
+<text x="607.8" y="392" font-size="13.5" font-weight="400" fill="#9ca3af">142.8</text>
+<rect x="530" y="401" width="72.2" height="13" rx="3.5" fill="#60a5fa"/>
+<text x="609.2" y="413" font-size="13.5" font-weight="400" fill="#9ca3af">145.7</text>
+<rect x="530" y="422" width="94.5" height="15" rx="3.5" fill="#ff5f5f"/>
+<text x="631.5" y="434" font-size="13.5" font-weight="700" fill="#f3f4f6">190.6</text>
+<line x1="422" y1="452" x2="754" y2="452" stroke="#1c2331"/>
+<text x="520" y="496" font-size="13.5" font-weight="600" fill="#f3f4f6" text-anchor="end">Peak (math)</text>
+<rect x="530" y="462" width="121.0" height="13" rx="3.5" fill="#64748b"/>
+<text x="658.0" y="474" font-size="13.5" font-weight="400" fill="#9ca3af">244.0</text>
+<rect x="530" y="483" width="125.3" height="13" rx="3.5" fill="#60a5fa"/>
+<text x="662.3" y="495" font-size="13.5" font-weight="400" fill="#9ca3af">252.7</text>
+<rect x="530" y="504" width="157.0" height="15" rx="3.5" fill="#ff5f5f"/>
+<text x="694.0" y="516" font-size="13.5" font-weight="700" fill="#f3f4f6">316.7</text>
 <rect x="32.0" y="560" width="237.3" height="108" rx="10" fill="#141a27" stroke="#1f2937" stroke-width="1"/>
-<text x="46.0" y="586.0" font-size="15" font-weight="700" fill="#f3f4f6" text-anchor="start" >v0.3.0</text>
-<text x="46.0" y="610.0" font-size="14" font-weight="600" fill="#f3f4f6" text-anchor="start" >27.0 GiB GPU weights</text>
-<text x="46.0" y="632.0" font-size="14" font-weight="500" fill="#c2c7d0" text-anchor="start" >266K FP8 KV (1.02×)</text>
-<text x="46.0" y="654.0" font-size="14" font-weight="400" fill="#9ca3af" text-anchor="start" >0.0201 KLD · 289s needles</text>
-<rect x="281.3" y="560" width="237.3" height="108" rx="10" fill="#141a27" stroke="#ff5f5f" stroke-width="1.5"/>
-<text x="295.3" y="586.0" font-size="15" font-weight="700" fill="#ff5f5f" text-anchor="start" >v0.4.0 Default (Lossless)</text>
-<text x="295.3" y="610.0" font-size="14" font-weight="600" fill="#f3f4f6" text-anchor="start" >26.0 GiB (−0.96 GiB)</text>
-<text x="295.3" y="632.0" font-size="14" font-weight="500" fill="#c2c7d0" text-anchor="start" >297K FP8 KV (1.13×)</text>
-<text x="295.3" y="654.0" font-size="14" font-weight="400" fill="#9ca3af" text-anchor="start" >0.0195 KLD · 130s needles</text>
-<rect x="530.7" y="560" width="237.3" height="108" rx="10" fill="#141a27" stroke="#fbbf24" stroke-width="1.5"/>
-<text x="544.7" y="586.0" font-size="15" font-weight="700" fill="#fbbf24" text-anchor="start" >v0.4.0 FP8 Fast (opt-in)</text>
-<text x="544.7" y="610.0" font-size="14" font-weight="600" fill="#f3f4f6" text-anchor="start" >24.4 GiB (−2.60 GiB)</text>
-<text x="544.7" y="632.0" font-size="14" font-weight="500" fill="#c2c7d0" text-anchor="start" >361K FP8 KV (1.38×)</text>
-<text x="544.7" y="654.0" font-size="14" font-weight="400" fill="#9ca3af" text-anchor="start" >0.0244 KLD · 126s needles</text>
-<text x="40.0" y="702.0" font-size="13" font-weight="400" fill="#9ca3af" text-anchor="start" >*2×166K wall = aggregate throughput across two concurrent 166K needle-in-a-haystack requests (331K tok total).</text>
+<text x="46.0" y="585" font-size="14.5" font-weight="700" fill="#60a5fa">v0.4.0 Pure BF16 (W8A16=0)</text>
+<text x="46.0" y="609" font-size="13.5" font-weight="600" fill="#f3f4f6">26.0 GiB GPU weights</text>
+<text x="46.0" y="631" font-size="13.5" font-weight="500" fill="#c2c7d0">0.0195 KLD · 95.2% Top-1</text>
+<text x="46.0" y="653" font-size="13" font-weight="400" fill="#9ca3af">2,770–3,031 prefill · 253 peak</text>
+<rect x="281.3" y="560" width="237.3" height="108" rx="10" fill="#141a27" stroke="#ff5f5f" stroke-width="1.6"/>
+<text x="295.3" y="585" font-size="14.5" font-weight="700" fill="#ff5f5f">v0.5.0 Default W8A16</text>
+<text x="295.3" y="609" font-size="13.5" font-weight="600" fill="#f3f4f6">22.3 GiB weights · mb=8192</text>
+<text x="295.3" y="631" font-size="13.5" font-weight="500" fill="#c2c7d0">0.0220 KLD (&lt; Official FP8)</text>
+<text x="295.3" y="653" font-size="13" font-weight="400" fill="#9ca3af">5,331 prefill · 316.7 peak</text>
+<rect x="530.7" y="560" width="237.3" height="108" rx="10" fill="#141a27" stroke="#fbbf24" stroke-width="1.6"/>
+<text x="544.7" y="585" font-size="14.5" font-weight="700" fill="#fbbf24">Fast Prefill &amp; sm_120 Beta</text>
+<text x="544.7" y="609" font-size="13.5" font-weight="600" fill="#f3f4f6">FAST_PREFILL=1: 5,842 tok/s</text>
+<text x="544.7" y="631" font-size="13.5" font-weight="500" fill="#c2c7d0">Blackwell sm_120 (Beta): 144.5</text>
+<text x="544.7" y="653" font-size="13" font-weight="400" fill="#9ca3af">26.7 GiB res · 32 GB 5090 ready</text>
+<text x="40" y="700" font-size="11.8" font-weight="400" fill="#9ca3af">*Fast = opt-in VLLM_QWEN4_FAST_PREFILL=1 (FP8 QSA + FP8 dense prefill, 0.0325 KLD); default uses 16-bit acts (0.0220 KLD).</text>
 </svg>
